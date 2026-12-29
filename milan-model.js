@@ -16,10 +16,13 @@
     ['NoLo', 45.4960, 9.2200, 'home', 27, 1100, 18, 6, 7, 3], ['Giambellino', 45.4490, 9.1390, 'home', 31, 1150, 35, 6, 6, 2]];
   const PLACES = P.map((p, id) => ({ id, name: p[0], lat: p[1], lon: p[2], kind: p[3], people: p[4], cars: p[5], parking: p[6], workers: p[7], shoppers: p[8], travellers: p[9] }));
 
-  const POWER = {                       // price in thousand euro for one socket, margin in euro for one charge
-    7: { ac: 1, price: 3, margin: 5 }, 11: { ac: 1, price: 4, margin: 5 }, 22: { ac: 1, price: 7, margin: 6 },
-    50: { price: 28, margin: 8 }, 150: { price: 64, margin: 10 }, 300: { price: 120, margin: 11 }
+  // price: thousand euro for one socket. sell: euro for one kWh, close to typical public prices in Italy in December 2026.
+  const POWER = {
+    7: { ac: 1, price: 6, sell: .66 }, 11: { ac: 1, price: 8, sell: .66 }, 22: { ac: 1, price: 13, sell: .66 },
+    50: { price: 55, sell: .71 }, 150: { price: 120, sell: .79 }, 300: { price: 210, sell: .79 }
   };
+  const KWH = 25;                       // energy in one charge
+  const VALUE = .8;                     // what an installed charger is still worth at the end of the year
   // How many drivers one socket can serve in a day. A car parked all night blocks the socket, whatever its power.
   const RATE = {
     residents: { 7: 1.3, 11: 1.35, 22: 1.4, 50: 5, 150: 9, 300: 11 }, workers: { 7: 1.3, 11: 1.6, 22: 1.8, 50: 5, 150: 9, 300: 11 },
@@ -41,7 +44,8 @@
     { id: 'august', from: 213, to: 243, quiet: true, title: 'August', text: 'The city empties for the holidays.', at: [] },
     { id: 'flood', from: 252, to: 272, title: 'The Lambro floods', text: 'Lambrate and Linate are closed to cars. Their drivers look for a charger in Città Studi and Rogoredo.', tip: '', at: [15, 3], off: true, move: [11, 2] },
     { id: 'strike', from: 311, to: 326, title: 'Metro strike', text: 'No metro. Many more people take the car to work.', tip: 'Offices and stations feel it most.', at: [], all: { workers: 1.7, travellers: 1.3 } }];
-  const START_MONEY = 1250, CUT = .2;
+  const START_MONEY = 2500, CUT = .2;
+  const BEST_GAIN = 1.1;
   let SCALE = .26, MIX = { residents: .08, workers: 1.1, shoppers: 1.5, travellers: 2 };
 
   function rng(seed) { let s = seed; return () => (s = (s * 16807) % 2147483647) / 2147483647; }
@@ -57,18 +61,24 @@
 
   function create() {
     return { day: 0, phase: 0, money: START_MONEY * (1 - CUT), sites: PLACES.map(() => []), mobile: null, sat: PLACES.map(() => 0), served: 0, wanted: 0,
-      need: 0, spread: 0, time: 0, income: 0, spent: 0, month: { income: 0, good: 0, want: 0 }, now: 0, who: PLACES.map(() => null), miss: PLACES.map(() => ({ travellers: 0, shoppers: 0, workers: 0, residents: 0 })) };
+      need: 0, spread: 0, time: 0, income: 0, spent: 0, lost: 0, months: MONTHS.map(() => ({ invested: 0, earned: 0 })), use: PLACES.map(() => []), busy: PLACES.map(() => 0), earned: PLACES.map(() => 0), month: { income: 0, good: 0, want: 0 }, now: 0, who: PLACES.map(() => null), miss: PLACES.map(() => ({ travellers: 0, shoppers: 0, workers: 0, residents: 0 })) };
   }
   const costOf = g => POWER[g.kw].price * SOCKET[g.socket].extra * g.n;
+  const now = s => s.months[s.live ? monthOf(s.day)[0] : 0];
   function build(s, id, g) {
     const c = costOf(g); if (c > s.money + 1e-9) return false;
-    s.money -= c; s.spent += c;
-    const same = s.sites[id].find(x => x.kw === g.kw && x.socket === g.socket && x.opens === (s.live ? s.day + 30 : 0));
-    if (same) same.n += g.n; else s.sites[id].push({ ...g, opens: s.live ? s.day + 30 : 0 });
+    const opens = s.live ? s.day + 30 : 0; s.money -= c; s.spent += c; now(s).invested += c;
+    const same = s.sites[id].find(x => x.kw === g.kw && x.socket === g.socket && Math.abs(x.opens - opens) < 3);
+    if (same) same.n += g.n; else s.sites[id].push({ ...g, opens, earned: 0, busy: 0 });
     return true;
   }
-  function refund(s, g) { return costOf(g) * (s.live && g.opens <= s.day ? .5 : 1); }
-  function remove(s, id, k) { const g = s.sites[id][k], r = refund(s, g); s.money += r; s.spent -= r; s.sites[id].splice(k, 1); return r; }
+  const share = (s, g) => !s.live ? 1 : g.opens > s.day ? .9 : .5;     // how much of the price comes back
+  function refund(s, g) { return costOf(g) * share(s, g); }
+  function remove(s, id, k) {
+    const g = s.sites[id][k], r = refund(s, g); s.money += r;
+    if (s.live) s.lost += costOf(g) - r; else { s.spent -= r; now(s).invested -= r; }
+    s.sites[id].splice(k, 1); return r;
+  }
   const active = (s, e) => s.day >= e.from && s.day < e.to;
 
   function wants(s, phase) {
@@ -82,8 +92,8 @@
   }
   function groups(s, id) {
     const off = EVENTS.some(e => e.off && active(s, e) && e.at.includes(id));
-    const g = off ? [] : s.sites[id].filter(x => x.opens <= s.day).map(x => ({ kw: x.kw, share: SOCKET[x.socket].share, left: x.n }));
-    if (s.mobile === id) g.push({ kw: 150, share: 1, left: 4, mobile: 1 });
+    const g = off ? [] : s.sites[id].filter(x => x.opens <= s.day).map(x => ({ kw: x.kw, share: SOCKET[x.socket].share, left: x.n, n: x.n, euro: 0, ref: x }));
+    if (s.mobile === id) g.push({ kw: 150, share: 1, left: 4, n: 4, euro: 0, mobile: 1 });
     return g;
   }
   function serve(want, gs) {
@@ -94,40 +104,44 @@
       for (const g of [...gs].sort((a, b) => FIT[w][b.kw] - FIT[w][a.kw] || a.kw - b.kw)) {
         const limit = g.kw > 22 ? want[w] * (bothKinds ? 1 : g.share) : left, fit = FIT[w][g.kw];
         const q = Math.min(left, g.left * RATE[w][g.kw], limit) * (fit < .35 ? fit : 1);
-        g.left -= q / RATE[w][g.kw]; left -= q; good += q * fit; who[w] += q * fit; euro += q * POWER[g.kw].margin;
+        g.left -= q / RATE[w][g.kw]; left -= q; good += q * fit; who[w] += q * fit; { const e = q * KWH * POWER[g.kw].sell; euro += e; g.euro += e; }
       }
     }
     return { good, total, euro, who };
   }
   // How one place does over a whole week: weekdays, nights and weekend together, so its colour stays calm.
   function week(s, want, id) {
-    let good = 0, total = 0, euro = 0; const who = Object.fromEntries(WHO.map(w => [w, [0, 0]]));
+    let good = 0, total = 0, euro = 0; const who = Object.fromEntries(WHO.map(w => [w, [0, 0]])), acc = new Map();
     PHASES.forEach(([, len], ph) => {
-      const r = serve(want[ph][id], groups(s, id)), k = len / WEEK;
+      const gs = groups(s, id), r = serve(want[ph][id], gs), k = len / WEEK;
+      for (const g of gs) { const f = 1 - g.left / g.n; let a = acc.get(g.ref); if (!a) acc.set(g.ref, a = [0, 0, 0]); a[0] += g.euro * k; a[1] += f * k; if (ph === s.phase) a[2] = f; }
       good += r.good * k; total += r.total * k; euro += r.euro * k;
       for (const w of WHO) { who[w][0] += r.who[w] * k; who[w][1] += want[ph][id][w] * k; }
     });
-    return { good, total, euro, who };
+    return { good, total, euro, who, acc };
   }
   // move the city forward by dt days
   function tick(s, dt) {
     const want = PHASES.map((_, ph) => wants(s, ph)); let good = 0, total = 0, euro = 0, even = 0;
     PLACES.forEach((p, i) => {
       const r = week(s, want, i), q = r.total > .01 ? r.good / r.total : s.sat[i];
-      s.sat[i] += (q - s.sat[i]) * Math.min(1, dt / 2.5); s.who[i] = r.who; for (const w of WHO) s.miss[i][w] += (r.who[w][1] - r.who[w][0]) * dt;
+      s.sat[i] += (q - s.sat[i]) * Math.min(1, dt / 2.5); s.who[i] = r.who; s.earned[i] += r.euro * dt / 1000;
+      { let n = 0, f = 0; for (const g of s.sites[i]) { const a = r.acc.get(g); g.now = a ? a[2] : 0; g.busy += ((a ? a[1] : 0) - g.busy) * Math.min(1, dt / 4); if (a) g.earned += a[0] * dt / 1000; if (g.opens <= s.day) { n += g.n; f += g.busy * g.n; } } s.busy[i] = n ? f / n : 0; } for (const w of WHO) s.miss[i][w] += (r.who[w][1] - r.who[w][0]) * dt;
       good += r.good; total += r.total; euro += r.euro; even += Math.min(1, s.sat[i] / GREEN) / PLACES.length;
     });
     const k = euro * dt / 1000;
-    s.money += k; s.income += k; s.month.income += k; s.month.good += good * dt; s.month.want += total * dt;
+    s.money += k; s.income += k; s.month.income += k; s.months[monthOf(s.day)[0]].earned += k; s.month.good += good * dt; s.month.want += total * dt;
     s.served += good * dt; s.wanted += total * dt; s.spread += even * dt; s.time += dt; s.now += (good / Math.max(1, total) - s.now) * Math.min(1, dt / 2.5);
     s.day += dt;
   }
+  const START = START_MONEY * (1 - CUT);
+  const worth = s => s.money + VALUE * s.sites.reduce((a, l) => a + l.reduce((b, g) => b + costOf(g), 0), 0);
+  const profit = s => worth(s) - START;
   function score(s) {
-    const need = s.wanted ? s.served / s.wanted : 0, spread = s.time ? s.spread / s.time : 0;
-    const value = s.sites.reduce((a, g) => a + g.reduce((b, x) => b + costOf(x) * .75, 0), 0), start = START_MONEY * (1 - CUT);
-    const gain = (s.money + value - start) / start, money = Math.max(0, Math.min(1, (gain + .25) / 1.15));
-    return { need, spread, money, gain, total: 50 * need + 25 * spread + 25 * money };
+    const need = s.wanted ? s.served / s.wanted : 0, spread = s.time ? s.spread / s.time : 0, gain = profit(s) / START;
+    const money = Math.max(0, Math.min(1, gain / BEST_GAIN));
+    return { need, spread, money, gain, total: 50 * money + 25 * need + 25 * spread };
   }
-  const api = { DAYS, MONTHS, PLACES, POWER, SOCKET, PHASES, WHO, EVENTS, START_MONEY, CUT, create, build, remove, refund, costOf, active, wants, tick, score, monthOf, groups, serve, base, GREEN, week, set: o => { if (o.scale) SCALE = o.scale; if (o.mix) MIX = o.mix; } };
+  const api = { KWH, VALUE, START, worth, profit, share, DAYS, MONTHS, PLACES, POWER, SOCKET, PHASES, WHO, EVENTS, START_MONEY, CUT, create, build, remove, refund, costOf, active, wants, tick, score, monthOf, groups, serve, base, GREEN, week, set: o => { if (o.scale) SCALE = o.scale; if (o.mix) MIX = o.mix; } };
   if (typeof module !== 'undefined') module.exports = api; else root.Milan = api;
 })(this);
