@@ -27,6 +27,7 @@
   };
   const SOCKET = { 'Type 2': { share: 1, extra: 1 }, CCS2: { share: .9, extra: 1 }, CHAdeMO: { share: .1, extra: 1 }, Both: { share: 1, extra: 1.12 } };
   const PHASES = [['Weekdays', 12], ['Nights', 8], ['Weekend', 8]];
+  const WEEK = PHASES.reduce((a, p) => a + p[1], 0), GREEN = .55;
   const WHO = ['travellers', 'shoppers', 'workers', 'residents'];
   const WHEN = { residents: [.15, 1.5, .7], workers: [1.5, .05, .05], shoppers: [.6, .1, 1.8], travellers: [1.1, .4, 1.1] };
   const FIT = {
@@ -40,8 +41,8 @@
     { id: 'august', from: 213, to: 243, quiet: true, title: 'August', text: 'The city empties for the holidays.', at: [] },
     { id: 'flood', from: 252, to: 272, title: 'The Lambro floods', text: 'Lambrate and Linate are closed to cars. Their drivers look for a charger in Città Studi and Rogoredo.', tip: '', at: [15, 3], off: true, move: [11, 2] },
     { id: 'strike', from: 311, to: 326, title: 'Metro strike', text: 'No metro. Many more people take the car to work.', tip: 'Offices and stations feel it most.', at: [], all: { workers: 1.7, travellers: 1.3 } }];
-  const START_MONEY = 1000, CUT = .2;
-  let SCALE = .3;
+  const START_MONEY = 1250, CUT = .2;
+  let SCALE = .26, MIX = { residents: .08, workers: 1.1, shoppers: 1.5, travellers: 2 };
 
   function rng(seed) { let s = seed; return () => (s = (s * 16807) % 2147483647) / 2147483647; }
   const local = (() => { const r = rng(2030); return PLACES.map(() => Object.fromEntries(WHO.map(w => [w, .78 + r() * .5]))); })();
@@ -49,14 +50,14 @@
   // charges wanted per day, before the time of day and events
   function base(p, day) {
     const grow = .85 + .4 * day / 365, l = local[p.id];
-    return { residents: p.cars * (1 - p.parking / 100) * SCALE * .085 * grow * l.residents, workers: p.workers * SCALE * 1.05 * grow * l.workers,
-      shoppers: p.shoppers * SCALE * .75 * grow * l.shoppers, travellers: p.travellers * SCALE * .8 * grow * l.travellers };
+    return { residents: p.cars * (1 - p.parking / 100) * SCALE * MIX.residents * grow * l.residents, workers: p.workers * SCALE * MIX.workers * grow * l.workers,
+      shoppers: p.shoppers * SCALE * MIX.shoppers * grow * l.shoppers, travellers: p.travellers * SCALE * MIX.travellers * grow * l.travellers };
   }
   function monthOf(day) { let m = 0; day = Math.min(364.99, day); while (day >= DAYS[m]) day -= DAYS[m++]; return [m, Math.floor(day) + 1, day / DAYS[m]]; }
 
   function create() {
     return { day: 0, phase: 0, money: START_MONEY * (1 - CUT), sites: PLACES.map(() => []), mobile: null, sat: PLACES.map(() => 0), served: 0, wanted: 0,
-      need: 0, spread: 0, time: 0, income: 0, spent: 0, month: { income: 0, good: 0, want: 0 }, now: 0, load: PLACES.map(() => 0) };
+      need: 0, spread: 0, time: 0, income: 0, spent: 0, month: { income: 0, good: 0, want: 0 }, now: 0, who: PLACES.map(() => null), miss: PLACES.map(() => ({ travellers: 0, shoppers: 0, workers: 0, residents: 0 })) };
   }
   const costOf = g => POWER[g.kw].price * SOCKET[g.socket].extra * g.n;
   function build(s, id, g) {
@@ -86,29 +87,39 @@
     return g;
   }
   function serve(want, gs) {
-    let good = 0, total = 0, euro = 0; const cap = gs.reduce((a, g) => a + g.left, 0);
+    let good = 0, total = 0, euro = 0; const who = {};
     for (const w of WHO) {
-      let left = want[w]; total += left;
+      let left = want[w]; total += left; who[w] = 0;
       const dcShare = gs.reduce((a, g) => Math.max(a, g.kw > 22 ? g.share : 0), 0), bothKinds = gs.some(g => g.kw > 22 && g.share === .9) && gs.some(g => g.kw > 22 && g.share === .1);
       for (const g of [...gs].sort((a, b) => FIT[w][b.kw] - FIT[w][a.kw] || a.kw - b.kw)) {
         const limit = g.kw > 22 ? want[w] * (bothKinds ? 1 : g.share) : left, fit = FIT[w][g.kw];
         const q = Math.min(left, g.left * RATE[w][g.kw], limit) * (fit < .35 ? fit : 1);
-        g.left -= q / RATE[w][g.kw]; left -= q; good += q * fit; euro += q * POWER[g.kw].margin;
+        g.left -= q / RATE[w][g.kw]; left -= q; good += q * fit; who[w] += q * fit; euro += q * POWER[g.kw].margin;
       }
     }
-    return { good, total, euro, busy: cap ? 1 - gs.reduce((a, g) => a + g.left, 0) / cap : 0 };
+    return { good, total, euro, who };
+  }
+  // How one place does over a whole week: weekdays, nights and weekend together, so its colour stays calm.
+  function week(s, want, id) {
+    let good = 0, total = 0, euro = 0; const who = Object.fromEntries(WHO.map(w => [w, [0, 0]]));
+    PHASES.forEach(([, len], ph) => {
+      const r = serve(want[ph][id], groups(s, id)), k = len / WEEK;
+      good += r.good * k; total += r.total * k; euro += r.euro * k;
+      for (const w of WHO) { who[w][0] += r.who[w] * k; who[w][1] += want[ph][id][w] * k; }
+    });
+    return { good, total, euro, who };
   }
   // move the city forward by dt days
   function tick(s, dt) {
-    const want = wants(s, s.phase); let good = 0, total = 0, euro = 0, even = 0;
+    const want = PHASES.map((_, ph) => wants(s, ph)); let good = 0, total = 0, euro = 0, even = 0;
     PLACES.forEach((p, i) => {
-      const r = serve(want[i], groups(s, i)), q = r.total > .01 ? r.good / r.total : 1;
-      s.sat[i] += (q - s.sat[i]) * Math.min(1, dt / 9); s.load[i] = r.busy;
-      good += r.good; total += r.total; euro += r.euro; even += Math.min(1, s.sat[i] / .6) / PLACES.length;
+      const r = week(s, want, i), q = r.total > .01 ? r.good / r.total : s.sat[i];
+      s.sat[i] += (q - s.sat[i]) * Math.min(1, dt / 2.5); s.who[i] = r.who; for (const w of WHO) s.miss[i][w] += (r.who[w][1] - r.who[w][0]) * dt;
+      good += r.good; total += r.total; euro += r.euro; even += Math.min(1, s.sat[i] / GREEN) / PLACES.length;
     });
     const k = euro * dt / 1000;
     s.money += k; s.income += k; s.month.income += k; s.month.good += good * dt; s.month.want += total * dt;
-    s.served += good * dt; s.wanted += total * dt; s.spread += even * dt; s.time += dt; s.now += (good / Math.max(1, total) - s.now) * Math.min(1, dt / 9);
+    s.served += good * dt; s.wanted += total * dt; s.spread += even * dt; s.time += dt; s.now += (good / Math.max(1, total) - s.now) * Math.min(1, dt / 2.5);
     s.day += dt;
   }
   function score(s) {
@@ -117,6 +128,6 @@
     const gain = (s.money + value - start) / start, money = Math.max(0, Math.min(1, (gain + .25) / 1.15));
     return { need, spread, money, gain, total: 50 * need + 25 * spread + 25 * money };
   }
-  const api = { DAYS, MONTHS, PLACES, POWER, SOCKET, PHASES, WHO, EVENTS, START_MONEY, CUT, create, build, remove, refund, costOf, active, wants, tick, score, monthOf, groups, serve, base, tune: v => SCALE = v };
+  const api = { DAYS, MONTHS, PLACES, POWER, SOCKET, PHASES, WHO, EVENTS, START_MONEY, CUT, create, build, remove, refund, costOf, active, wants, tick, score, monthOf, groups, serve, base, GREEN, week, set: o => { if (o.scale) SCALE = o.scale; if (o.mix) MIX = o.mix; } };
   if (typeof module !== 'undefined') module.exports = api; else root.Milan = api;
 })(this);
