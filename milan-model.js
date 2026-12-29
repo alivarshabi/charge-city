@@ -1,0 +1,122 @@
+// Milan 2030: the rules. Places are real, every number is invented.
+(function (root) {
+  const DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  // name, lat, lon, kind, people (thousand), electric cars, % homes with private parking, workers, shoppers, travellers (thousand a day)
+  const P = [
+    ['Centrale', 45.4860, 9.2040, 'hub', 14, 900, 25, 22, 10, 95], ['Cadorna', 45.4680, 9.1750, 'hub', 9, 800, 30, 18, 9, 48],
+    ['Rogoredo', 45.4340, 9.2400, 'hub', 13, 700, 45, 9, 4, 40], ['Linate', 45.4490, 9.2780, 'airport', 2, 120, 80, 8, 2, 30],
+    ['Porta Nuova', 45.4815, 9.1890, 'office', 8, 950, 60, 45, 16, 12], ['CityLife', 45.4780, 9.1560, 'office', 11, 1300, 75, 26, 22, 3],
+    ['Bicocca', 45.5180, 9.2120, 'office', 18, 900, 50, 30, 14, 5], ['Duomo', 45.4640, 9.1910, 'shop', 7, 600, 20, 38, 85, 20],
+    ['Buenos Aires', 45.4785, 9.2110, 'shop', 24, 1300, 18, 16, 48, 6], ['Portello', 45.4880, 9.1470, 'shop', 15, 1000, 60, 9, 34, 2],
+    ['Bovisa', 45.5050, 9.1600, 'campus', 20, 850, 35, 21, 4, 7], ['Città Studi', 45.4775, 9.2300, 'campus', 32, 1500, 22, 27, 8, 5],
+    ['Isola', 45.4900, 9.1860, 'home', 21, 1250, 20, 8, 9, 3], ['Navigli', 45.4510, 9.1740, 'home', 26, 1350, 15, 8, 20, 4],
+    ['Porta Romana', 45.4510, 9.2040, 'home', 30, 1700, 25, 15, 9, 6], ['Lambrate', 45.4840, 9.2430, 'home', 22, 1000, 35, 8, 5, 14],
+    ['San Siro', 45.4780, 9.1240, 'home', 34, 1500, 40, 5, 6, 6], ['Barona', 45.4350, 9.1550, 'home', 29, 1050, 45, 6, 5, 2],
+    ['NoLo', 45.4960, 9.2200, 'home', 27, 1100, 18, 6, 7, 3], ['Giambellino', 45.4490, 9.1390, 'home', 31, 1150, 35, 6, 6, 2]];
+  const PLACES = P.map((p, id) => ({ id, name: p[0], lat: p[1], lon: p[2], kind: p[3], people: p[4], cars: p[5], parking: p[6], workers: p[7], shoppers: p[8], travellers: p[9] }));
+
+  const POWER = {                       // price in thousand euro for one socket, margin in euro for one charge
+    7: { ac: 1, price: 3, margin: 5 }, 11: { ac: 1, price: 4, margin: 5 }, 22: { ac: 1, price: 7, margin: 6 },
+    50: { price: 28, margin: 8 }, 150: { price: 64, margin: 10 }, 300: { price: 120, margin: 11 }
+  };
+  // How many drivers one socket can serve in a day. A car parked all night blocks the socket, whatever its power.
+  const RATE = {
+    residents: { 7: 1.3, 11: 1.35, 22: 1.4, 50: 5, 150: 9, 300: 11 }, workers: { 7: 1.3, 11: 1.6, 22: 1.8, 50: 5, 150: 9, 300: 11 },
+    shoppers: { 7: 3, 11: 3.5, 22: 5, 50: 10, 150: 15, 300: 17 }, travellers: { 7: 2, 11: 2.5, 22: 4, 50: 11, 150: 25, 300: 36 }
+  };
+  const SOCKET = { 'Type 2': { share: 1, extra: 1 }, CCS2: { share: .9, extra: 1 }, CHAdeMO: { share: .1, extra: 1 }, Both: { share: 1, extra: 1.12 } };
+  const PHASES = [['Weekdays', 12], ['Nights', 8], ['Weekend', 8]];
+  const WHO = ['travellers', 'shoppers', 'workers', 'residents'];
+  const WHEN = { residents: [.15, 1.5, .7], workers: [1.5, .05, .05], shoppers: [.6, .1, 1.8], travellers: [1.1, .4, 1.1] };
+  const FIT = {
+    residents: { 7: 1, 11: 1, 22: .95, 50: .55, 150: .45, 300: .4 }, workers: { 7: 1, 11: 1, 22: 1, 50: .6, 150: .45, 300: .4 },
+    shoppers: { 7: .3, 11: .45, 22: .9, 50: 1, 150: .9, 300: .85 }, travellers: { 7: .03, 11: .06, 22: .2, 50: .7, 150: 1, 300: 1 }
+  };
+  const SEASON = [1.08, 1.05, 1, .97, .96, .98, .9, .48, 1, 1.02, 1.06, 1.14];
+  const EVENTS = [                      // from and to are days of the year
+    { id: 'games', from: 36, to: 54, warn: 12, title: 'Big sports event', text: 'Thousands of visitors are driving to San Siro and Rogoredo.', tip: 'Travellers are in a hurry.', at: [16, 2], boost: { travellers: 5, shoppers: 2 } },
+    { id: 'heat', from: 166, to: 194, title: 'Heatwave: power cut', text: 'The grid is overloaded. Chargers in San Siro, CityLife, Portello and Giambellino are off.', tip: 'Your mobile charger has its own battery.', at: [16, 5, 9, 19], off: true },
+    { id: 'august', from: 213, to: 243, quiet: true, title: 'August', text: 'The city empties for the holidays.', at: [] },
+    { id: 'flood', from: 252, to: 272, title: 'The Lambro floods', text: 'Lambrate and Linate are closed to cars. Their drivers look for a charger in Città Studi and Rogoredo.', tip: '', at: [15, 3], off: true, move: [11, 2] },
+    { id: 'strike', from: 311, to: 326, title: 'Metro strike', text: 'No metro. Many more people take the car to work.', tip: 'Offices and stations feel it most.', at: [], all: { workers: 1.7, travellers: 1.3 } }];
+  const START_MONEY = 1000, CUT = .2;
+  let SCALE = .3;
+
+  function rng(seed) { let s = seed; return () => (s = (s * 16807) % 2147483647) / 2147483647; }
+  const local = (() => { const r = rng(2030); return PLACES.map(() => Object.fromEntries(WHO.map(w => [w, .78 + r() * .5]))); })();
+
+  // charges wanted per day, before the time of day and events
+  function base(p, day) {
+    const grow = .85 + .4 * day / 365, l = local[p.id];
+    return { residents: p.cars * (1 - p.parking / 100) * SCALE * .085 * grow * l.residents, workers: p.workers * SCALE * 1.05 * grow * l.workers,
+      shoppers: p.shoppers * SCALE * .75 * grow * l.shoppers, travellers: p.travellers * SCALE * .8 * grow * l.travellers };
+  }
+  function monthOf(day) { let m = 0; day = Math.min(364.99, day); while (day >= DAYS[m]) day -= DAYS[m++]; return [m, Math.floor(day) + 1, day / DAYS[m]]; }
+
+  function create() {
+    return { day: 0, phase: 0, money: START_MONEY * (1 - CUT), sites: PLACES.map(() => []), mobile: null, sat: PLACES.map(() => 0), served: 0, wanted: 0,
+      need: 0, spread: 0, time: 0, income: 0, spent: 0, month: { income: 0, good: 0, want: 0 }, now: 0, load: PLACES.map(() => 0) };
+  }
+  const costOf = g => POWER[g.kw].price * SOCKET[g.socket].extra * g.n;
+  function build(s, id, g) {
+    const c = costOf(g); if (c > s.money + 1e-9) return false;
+    s.money -= c; s.spent += c;
+    const same = s.sites[id].find(x => x.kw === g.kw && x.socket === g.socket && x.opens === (s.live ? s.day + 30 : 0));
+    if (same) same.n += g.n; else s.sites[id].push({ ...g, opens: s.live ? s.day + 30 : 0 });
+    return true;
+  }
+  function refund(s, g) { return costOf(g) * (s.live && g.opens <= s.day ? .5 : 1); }
+  function remove(s, id, k) { const g = s.sites[id][k], r = refund(s, g); s.money += r; s.spent -= r; s.sites[id].splice(k, 1); return r; }
+  const active = (s, e) => s.day >= e.from && s.day < e.to;
+
+  function wants(s, phase) {
+    const season = SEASON[monthOf(s.day)[0]], out = PLACES.map(p => { const b = base(p, s.day), o = {}; for (const w of WHO) o[w] = b[w] * WHEN[w][phase] * (w === 'travellers' ? .5 + .5 * season : season); return o; });
+    for (const e of EVENTS) if (active(s, e)) {
+      if (e.boost) for (const i of e.at) for (const w in e.boost) out[i][w] *= e.boost[w];
+      if (e.all) for (const o of out) for (const w in e.all) o[w] *= e.all[w];
+      if (e.move) e.at.forEach((i, k) => { for (const w of WHO) { out[e.move[k]][w] += out[i][w] * .7; out[i][w] = 0; } });
+    }
+    return out;
+  }
+  function groups(s, id) {
+    const off = EVENTS.some(e => e.off && active(s, e) && e.at.includes(id));
+    const g = off ? [] : s.sites[id].filter(x => x.opens <= s.day).map(x => ({ kw: x.kw, share: SOCKET[x.socket].share, left: x.n }));
+    if (s.mobile === id) g.push({ kw: 150, share: 1, left: 4, mobile: 1 });
+    return g;
+  }
+  function serve(want, gs) {
+    let good = 0, total = 0, euro = 0; const cap = gs.reduce((a, g) => a + g.left, 0);
+    for (const w of WHO) {
+      let left = want[w]; total += left;
+      const dcShare = gs.reduce((a, g) => Math.max(a, g.kw > 22 ? g.share : 0), 0), bothKinds = gs.some(g => g.kw > 22 && g.share === .9) && gs.some(g => g.kw > 22 && g.share === .1);
+      for (const g of [...gs].sort((a, b) => FIT[w][b.kw] - FIT[w][a.kw] || a.kw - b.kw)) {
+        const limit = g.kw > 22 ? want[w] * (bothKinds ? 1 : g.share) : left, fit = FIT[w][g.kw];
+        const q = Math.min(left, g.left * RATE[w][g.kw], limit) * (fit < .35 ? fit : 1);
+        g.left -= q / RATE[w][g.kw]; left -= q; good += q * fit; euro += q * POWER[g.kw].margin;
+      }
+    }
+    return { good, total, euro, busy: cap ? 1 - gs.reduce((a, g) => a + g.left, 0) / cap : 0 };
+  }
+  // move the city forward by dt days
+  function tick(s, dt) {
+    const want = wants(s, s.phase); let good = 0, total = 0, euro = 0, even = 0;
+    PLACES.forEach((p, i) => {
+      const r = serve(want[i], groups(s, i)), q = r.total > .01 ? r.good / r.total : 1;
+      s.sat[i] += (q - s.sat[i]) * Math.min(1, dt / 9); s.load[i] = r.busy;
+      good += r.good; total += r.total; euro += r.euro; even += Math.min(1, s.sat[i] / .6) / PLACES.length;
+    });
+    const k = euro * dt / 1000;
+    s.money += k; s.income += k; s.month.income += k; s.month.good += good * dt; s.month.want += total * dt;
+    s.served += good * dt; s.wanted += total * dt; s.spread += even * dt; s.time += dt; s.now += (good / Math.max(1, total) - s.now) * Math.min(1, dt / 9);
+    s.day += dt;
+  }
+  function score(s) {
+    const need = s.wanted ? s.served / s.wanted : 0, spread = s.time ? s.spread / s.time : 0;
+    const value = s.sites.reduce((a, g) => a + g.reduce((b, x) => b + costOf(x) * .75, 0), 0), start = START_MONEY * (1 - CUT);
+    const gain = (s.money + value - start) / start, money = Math.max(0, Math.min(1, (gain + .25) / 1.15));
+    return { need, spread, money, gain, total: 50 * need + 25 * spread + 25 * money };
+  }
+  const api = { DAYS, MONTHS, PLACES, POWER, SOCKET, PHASES, WHO, EVENTS, START_MONEY, CUT, create, build, remove, refund, costOf, active, wants, tick, score, monthOf, groups, serve, base, tune: v => SCALE = v };
+  if (typeof module !== 'undefined') module.exports = api; else root.Milan = api;
+})(this);

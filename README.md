@@ -2,6 +2,10 @@
 
 A web game about placing electric car chargers. Everything in it is synthetic: the city, the demand and the numbers.
 
+## Milan 2030 (prototype)
+
+The next version of the game, at `/demo`: run Milan's chargers for one year on a 3D map. Files: `milan.html` (page) and `milan-model.js` (rules). The places are real, all numbers are invented.
+
 ## Start
 
 You need Python 3.9 or newer. Nothing else to install.

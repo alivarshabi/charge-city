@@ -18,6 +18,8 @@ YEAR_SECONDS = {1: 180, 2: 120, 3: 120}     # change the time limits here
 GRACE = 8                                   # seconds allowed for a slow connection
 FIELDS = ["Mobility", "Energy", "Management", "Computer science or data", "Other engineering", "Design or architecture", "Other"]
 SESSION_DAYS = 30
+PAGES = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
+         "/demo": ("milan.html", "text/html; charset=utf-8"), "/milan-model.js": ("milan-model.js", "text/javascript; charset=utf-8")}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS players(id INTEGER PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, field TEXT, salt BLOB, pw BLOB, created REAL);
@@ -329,9 +331,12 @@ class Web(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path.startswith("/api/"):
             return self.handle_api("GET")
-        if path in ("/", "/index.html"):
-            with open(os.path.join(HERE, "index.html"), "rb") as f:
-                return self.send(200, f.read(), "text/html; charset=utf-8")
+        if path == "/demo/":
+            path = "/demo"
+        if path in PAGES:
+            name, kind = PAGES[path]
+            with open(os.path.join(HERE, name), "rb") as f:
+                return self.send(200, f.read(), kind)
         self.send(404, b"Not found", "text/plain")
 
     def do_POST(self):
