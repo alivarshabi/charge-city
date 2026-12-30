@@ -1,6 +1,13 @@
 // Texts of the game in Italian. Key: the English text. A missing text is shown in English.
 (function (root) {
 const T = {
+"Missed a day": "Persi al giorno",
+"want a charge today": "vogliono ricaricare oggi",
+"{r} of {n} got it": "{r} su {n} serviti",
+"{r} of {n}, too slow": "{r} su {n}, lento",
+"Download the full guide (PDF)": "Scarica la guida completa (PDF)",
+"Colours compare an area with the whole city: green is ahead, red is behind. A number such as −73 is how many drivers you miss there every day.": "I colori confrontano una zona con tutta la città: verde è avanti, rosso è indietro. Un numero come −73 indica quanti automobilisti perdi lì ogni giorno.",
+"Green areas are ahead of the city, red areas are behind. The number is how many drivers you miss there every day. Spend what you earn where it helps most.": "Le zone verdi sono avanti rispetto alla città, quelle rosse indietro. Il numero indica quanti automobilisti perdi lì ogni giorno. Spendi quello che guadagni dove serve di più.",
 "all night": "tutta la notte",
 "half a day": "mezza giornata",
 "one lecture": "una lezione",
@@ -180,7 +187,6 @@ const T = {
 "Closed by the flood": "Chiusa per l'alluvione",
 "No power": "Senza corrente",
 "nobody waiting": "nessuno in attesa",
-"too slow": "lento",
 "Campus, inside Municipio 9": "Campus, nel Municipio 9",
 "Airport, outside the city": "Aeroporto, fuori città",
 "Area": "Zona",
@@ -229,7 +235,6 @@ const T = {
 "Tap an area on the map, for example Duomo.": "Tocca una zona sulla mappa, per esempio Duomo.",
 "These people come here by car. How long they stay tells you which charger fits them.": "Queste persone arrivano in auto. Quanto restano ti dice quale colonnina serve.",
 "Well done! Now build in the other areas too. Then press Start the year.": "Ottimo! Ora costruisci anche nelle altre zone. Poi premi Inizia l'anno.",
-"Green areas are fine. Red areas are losing drivers. Look at the Dashboard and spend what you earn.": "Le zone verdi vanno bene. Quelle rosse perdono clienti. Guarda la Dashboard e investi quello che guadagni.",
 "Next": "Avanti",
 "Got it": "Ho capito",
 "Skip": "Salta",
@@ -292,7 +297,6 @@ const T = {
 "Price": "Prezzo",
 "How many": "Quante",
 "Who is here": "Chi c'è qui",
-"charged per day": "ricaricati al giorno",
 "Chargers here": "Colonnine qui",
 "Undo": "Annulla",
 "Confirm": "Conferma",

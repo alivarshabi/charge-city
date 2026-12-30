@@ -22,7 +22,8 @@ LEVELS = ["Bachelor", "Master", "PhD", "Working", "Other"]
 FIELDS = ["Mobility Engineering", "Energy Engineering", "Management Engineering", "Electrical Engineering", "Mechanical Engineering",
           "Computer Science or Data", "Civil or Environmental Engineering", "Architecture or Design", "Economics or Business", "Other"]
 HTML, JS = "text/html; charset=utf-8", "text/javascript; charset=utf-8"
-PAGES = {"/": ("milan.html", HTML), "/demo": ("milan.html", HTML), "/admin": ("admin.html", HTML), "/milan-model.js": ("milan-model.js", JS), "/milan-lang.js": ("milan-lang.js", JS), "/preview.png": ("preview.png", "image/png")}
+PAGES = {"/": ("milan.html", HTML), "/demo": ("milan.html", HTML), "/admin": ("admin.html", HTML), "/milan-model.js": ("milan-model.js", JS), "/milan-lang.js": ("milan-lang.js", JS), "/preview.png": ("preview.png", "image/png"),
+         "/milan-2030-guide-en.pdf": ("milan-2030-guide-en.pdf", "application/pdf"), "/milan-2030-guide-it.pdf": ("milan-2030-guide-it.pdf", "application/pdf")}
 KEEP_YEARS = 2                  # accounts that nobody used for this long are erased
 RULES = 2                       # version of the game rules; results of older versions cannot be compared and are not shown to players
 BACKUPS = 7                     # daily copies of the database that stay on the server

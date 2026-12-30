@@ -46,6 +46,8 @@ Update: `cd ~/charge-city && git pull`, then **Reload** on the Web page. Players
 | `rules.py` | the same rules for the server, and the crises |
 | `server.py`, `hosting.py` | server for your computer, and for a web host |
 | `milan-2030-data.xlsx` | the facts from the game for players who want to prepare |
+| `milan-2030-guide-en.pdf`, `milan-2030-guide-it.pdf` | the guide for players |
+| `make-guide.py` | makes the two guides again after a change of the game (needs Playwright) |
 | `test_rules.py` | checks that both rule files agree (needs Node.js) |
 
 If you change a number, change it in `milan-model.js` and `rules.py`, then run `python3 test_rules.py`.
