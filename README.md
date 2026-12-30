@@ -4,7 +4,7 @@ A web game about placing electric car chargers. Everything in it is synthetic: t
 
 ## Milan 2030 (prototype)
 
-The next version of the game, at `/demo`: run Milan's chargers for one year on a 3D map. Files: `milan.html` (page) and `milan-model.js` (rules). The places are real, all numbers are invented.
+The next version of the game, at `/demo`: run Milan's chargers for one year on a 3D map. Files: `milan.html` (page) and `milan-model.js` (rules). The map is the real shape of Milan's 9 Municipi (City of Milan open data, CC BY). Residents and jobs are official figures; students, travellers and electric cars are estimates; driver behaviour, market share, parking places and the size of the crises are invented. Every source is named in `milan-model.js` and in the game.
 
 ## Start
 
