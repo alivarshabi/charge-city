@@ -24,6 +24,7 @@ FIELDS = ["Mobility Engineering", "Energy Engineering", "Management Engineering"
 HTML, JS = "text/html; charset=utf-8", "text/javascript; charset=utf-8"
 PAGES = {"/": ("milan.html", HTML), "/demo": ("milan.html", HTML), "/admin": ("admin.html", HTML), "/milan-model.js": ("milan-model.js", JS), "/milan-lang.js": ("milan-lang.js", JS), "/preview.png": ("preview.png", "image/png")}
 KEEP_YEARS = 2                  # accounts that nobody used for this long are erased
+RULES = 2                       # version of the game rules; results of older versions cannot be compared and are not shown to players
 BACKUPS = 7                     # daily copies of the database that stay on the server
 EMAIL = re.compile(r"[^@\s<>\"']+@[^@\s<>\"']+\.[^@\s<>\"']{2,}")
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -52,6 +53,8 @@ def setup():
     c = db()
     c.executescript(SCHEMA)
     have = {r["name"] for r in c.execute("PRAGMA table_info(players)")}
+    if "rules" not in {r["name"] for r in c.execute("PRAGMA table_info(games)")}:
+        c.execute("ALTER TABLE games ADD COLUMN rules INTEGER DEFAULT 1")
     for col in ("linkedin TEXT DEFAULT ''", "show_li INTEGER DEFAULT 0"):       # columns that came later
         if col.split()[0] not in have:
             c.execute("ALTER TABLE players ADD COLUMN " + col)
@@ -201,7 +204,7 @@ def close_game(c, g, tick):
     full = tick >= R.TICKS
     c.execute("UPDATE games SET finished=?,complete=?,tick=?,profit=?,live=?,result=? WHERE id=? AND finished IS NULL",
               (time.time(), int(full), tick, r["profit"], r["profit"], json.dumps(r), g["id"]))
-    note(c, g["player"], "finished a game" if full else "stopped a game", f"{g['mode']}, profit {round(r['profit'])}k")
+    note(c, g["player"], "finished a game" if full else "stopped a game", f"{g['mode']}, earned {round(r['profit'])}k")
     return r
 
 
@@ -360,7 +363,7 @@ class Web(BaseHTTPRequestHandler):
 
     def me(self, c, p):
         contest = contest_now(c)
-        rows = c.execute("SELECT * FROM games WHERE player=? ORDER BY id DESC", (p["id"],)).fetchall()
+        rows = c.execute("SELECT * FROM games WHERE player=? AND rules=? ORDER BY id DESC", (p["id"], RULES)).fetchall()
         done = [g for g in rows if g["complete"]]
         prac = [g["profit"] for g in done if g["mode"] == "practice"]
         off = next((g for g in rows if g["official"] and g["contest"] == contest["n"]), None)
@@ -368,7 +371,7 @@ class Web(BaseHTTPRequestHandler):
         going = next((g for g in rows if g["finished"] is None and now < (g["go"] or g["created"] + R.PLAN) + R.TICKS), None)
         rank = players = None
         if off and off["complete"]:
-            board = c.execute("SELECT profit FROM games WHERE official=1 AND contest=? AND complete=1", (contest["n"],)).fetchall()
+            board = c.execute("SELECT profit FROM games WHERE official=1 AND contest=? AND complete=1 AND rules=?", (contest["n"], RULES)).fetchall()
             players, rank = len(board), 1 + sum(b["profit"] > off["profit"] for b in board)
         return {"first": p["first"], "last": p["last"], "email": p["email"], "status": p["status"], "admin": p["admin"], "university": p["university"],
                 "field": p["field"], "level": p["level"], "birth": p["birth"], "gender": p["gender"], "linkedin": p["linkedin"], "show_li": p["show_li"],
@@ -383,10 +386,10 @@ class Web(BaseHTTPRequestHandler):
         contest = contest_now(c)
         now, rows = time.time(), {}
         if mode == "contest":
-            q = c.execute("SELECT g.*,p.first,p.last,p.university,p.linkedin,p.show_li FROM games g JOIN players p ON p.id=g.player WHERE g.official=1 AND g.contest=? "
+            q = c.execute(f"SELECT g.*,p.first,p.last,p.university,p.linkedin,p.show_li FROM games g JOIN players p ON p.id=g.player WHERE g.rules={RULES} AND g.official=1 AND g.contest=? "
                           "AND p.status='approved' AND (g.complete=1 OR g.finished IS NULL)", (contest["n"],))
         else:
-            q = c.execute("SELECT g.*,p.first,p.last,p.university,p.linkedin,p.show_li FROM games g JOIN players p ON p.id=g.player WHERE g.mode='practice' "
+            q = c.execute(f"SELECT g.*,p.first,p.last,p.university,p.linkedin,p.show_li FROM games g JOIN players p ON p.id=g.player WHERE g.rules={RULES} AND g.mode='practice' "
                           "AND p.status='approved' AND (g.complete=1 OR (g.finished IS NULL AND g.created>?))", (now - R.PLAN - R.TICKS - SLOW,))
         for g in q:
             live = g["finished"] is None
@@ -566,8 +569,8 @@ class Web(BaseHTTPRequestHandler):
                 raise Oops("Your contest game is still running. Go back to it first.", 409)
             g = start_clock(c, g, now)
             close_game(c, g, max(0, tick_now(g, now)))
-        gid = c.execute("INSERT INTO games(player,mode,official,contest,events,created) VALUES(?,?,?,?,?,?)",
-                        (p["id"], mode, official, contest["n"] if mode == "contest" else None, json.dumps(events or R.crises()), now)).lastrowid
+        gid = c.execute("INSERT INTO games(player,mode,official,contest,events,created,rules) VALUES(?,?,?,?,?,?,?)",
+                        (p["id"], mode, official, contest["n"] if mode == "contest" else None, json.dumps(events or R.crises()), now, RULES)).lastrowid
         note(c, p["id"], "started a game", mode)
         g = c.execute("SELECT * FROM games WHERE id=?", (gid,)).fetchone()
         c.execute("COMMIT")
@@ -583,8 +586,8 @@ class Web(BaseHTTPRequestHandler):
         if (method, what) == ("GET", "players"):
             sweep(c)
             rows = c.execute("SELECT p.*,(SELECT COUNT(*) FROM games g WHERE g.player=p.id AND g.mode='practice') practised,"
-                             "(SELECT MAX(profit) FROM games g WHERE g.player=p.id AND g.mode='practice' AND g.complete=1) best,"
-                             "(SELECT profit FROM games g WHERE g.player=p.id AND g.official=1 AND g.complete=1 ORDER BY id DESC LIMIT 1) contest,"
+                             f"(SELECT MAX(profit) FROM games g WHERE g.player=p.id AND g.rules={RULES} AND g.mode='practice' AND g.complete=1) best,"
+                             f"(SELECT profit FROM games g WHERE g.player=p.id AND g.rules={RULES} AND g.official=1 AND g.complete=1 ORDER BY id DESC LIMIT 1) contest,"
                              "(SELECT COUNT(*) FROM games g WHERE g.player=p.id AND g.finished IS NULL) playing FROM players p ORDER BY p.id DESC").fetchall()
             keep = ("id", "linkedin", "show_li", "email", "first", "last", "birth", "gender", "field", "university", "level", "status", "admin", "created", "seen", "practised", "best", "contest", "playing")
             contest = contest_now(c)
@@ -625,7 +628,7 @@ class Web(BaseHTTPRequestHandler):
                 if not g:
                     raise Oops("Game not found.", 404)
                 c.execute("DELETE FROM games WHERE id=?", (pid,))
-                note(c, g["player"], "a game was deleted", f"{g['mode']}, profit {round(g['profit'] or 0)}k, by {me['first']}")
+                note(c, g["player"], "a game was deleted", f"{g['mode']}, earned {round(g['profit'] or 0)}k, by {me['first']}")
                 return {"ok": True}
             if what == "game":
                 g = c.execute("SELECT * FROM games WHERE id=?", (pid,)).fetchone()

@@ -12,9 +12,9 @@ PEOPLE = [(97930, 208503, 15340, 55000, 90000), (162228, 89669, 3833, 0, 320000)
 NAMES = ["Duomo", "Centrale", "Città Studi", "Porta Romana", "Bocconi", "Navigli", "San Siro", "CityLife", "Garibaldi", "Bovisa", "Linate"]
 KW, AC = [7, 11, 22, 50, 150, 300], 3
 PRICE, SELL, REAL = [6, 7, 8, 40, 80, 120], [.66, .66, .66, .71, .79, .79], [7, 10, 14, 45, 110, 170]
-VALUE, BACK, MOBILE, SHARE = .8, .5, 2, .08
+BACK, MOBILE, SHARE = .5, 2, .08
 EV_START, EV_END, CITY, FLEET = 52000, 69000, 1407044, 710000
-START_MONEY, CUT = 4000, .2
+START_MONEY, CUT = 2500, .2
 START = START_MONEY * (1 - CUT)
 WHO = ["travellers", "shoppers", "students", "workers", "residents"]
 D = {"travellers": dict(kwh=24, stay=.25, hours=5, ac=.1, dc=1, long=0, when=(1.1, .4, 1.1)),
@@ -168,8 +168,7 @@ def replay(actions, events, upto=TICKS):
             want += w * dt
         money += e_all
         income += e_all
-    worth = money + sum(VALUE * PRICE[k] * l[k] for l in n for k in range(6))
-    return {"profit": worth - START, "invested": invested, "income": income, "money": money, "served": good / want if want else 0, "chargers": n}
+    return {"profit": income, "invested": invested, "income": income, "money": money, "served": good / want if want else 0, "chargers": n}
 
 
 def crises(rng=None):

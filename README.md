@@ -1,6 +1,6 @@
 # Milan 2030
 
-A web game about electric car chargers. You run a charging company in Milan for one year: 3 minutes to plan, then one minute for each month. The highest profit wins.
+A web game about electric car chargers. You run a charging company in Milan for one year: 3 minutes to plan, then one minute for each month. The player who earns the most wins. It is made for a laptop or computer, in English and Italian.
 
 - 3D map with the real borders of Milan's 9 Municipi, plus Bovisa and Linate
 - Accounts that an admin approves, practice games, one contest game per player, live ranking
@@ -40,7 +40,7 @@ Update: `cd ~/charge-city && git pull`, then **Reload** on the Web page. Players
 |---|---|
 | `milan.html` | the game |
 | `admin.html` | the admin panel |
-| `milan-lang.js` | the texts in Italian and Persian |
+| `milan-lang.js` | the texts in Italian |
 | `preview.png` | the picture that LinkedIn shows with the link |
 | `milan-model.js` | rules and data for the page |
 | `rules.py` | the same rules for the server, and the crises |

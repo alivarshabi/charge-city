@@ -25,7 +25,6 @@
   // sell: euro for one kWh (typical public prices in Italy, December 2026). real: average power a car really takes, kW (estimate).
   const KW = [7, 11, 22, 50, 150, 300], AC = 3;                                // the first three are AC
   const PRICE = [6, 7, 8, 40, 80, 120], SELL = [.66, .66, .66, .71, .79, .79], REAL = [7, 10, 14, 45, 110, 170];
-  const VALUE = .8;                     // what an installed charger is still worth at the end of the year
   const BACK = .5;                      // what you get back for a charger you remove during the year
   const MOBILE = 2;                     // the mobile charger: two DC 150 points with their own battery
 
@@ -49,7 +48,7 @@
   }
   const SEASON = [1.03, 1.03, 1, 1, 1, .98, .9, .55, 1, 1.02, 1.03, 1.02];
   const SHARE = .08;                    // your company's part of the market
-  const START_MONEY = 4000, CUT = .2;   // about what the cheapest plan needs to serve all of Milan in January, then a cut
+  const START_MONEY = 2500, CUT = .2;   // after the cut a perfect plan can serve about 72% of Milan in January; the rest must come from what you earn
 
   // Default crises, used only for tests. In a real game the server sends its own dates and places.
   const EVENTS = [
@@ -140,8 +139,7 @@
     for (let i = 0; i < PLACES.length; i++) { const r = s.now[i], e = r.euro * dt / 1000; euro += e; good += r.good * dt; want += r.want * dt; s.earned[i] += e; for (const w of WHO) s.miss[i][w] += (r.who[w][1] - r.who[w][0]) * dt; }
     s.money += euro; s.income += euro; M.earned += euro; s.good += good; s.want += want; M.good += good; M.want += want; s.tick++;
   }
-  function worth(s) { let v = s.money; for (const l of s.n) for (let k = 0; k < 6; k++) v += VALUE * PRICE[k] * l[k]; return v; }
-  const profit = s => worth(s) - START;
+  const profit = s => s.income;           // the score: everything that was earned from charging
   // borders of the 9 Municipi (lon, lat), City of Milan open data ds379, simplified
   const GEO = {
     0: [9.1944,45.4795,9.1875,45.48,9.1822,45.4821,9.1726,45.4811,9.1649,45.4759,9.1617,45.4701,9.165,45.4676,9.1634,45.4613,9.1773,45.4529,9.2026,45.452,9.2077,45.4605,9.2064,45.474],
@@ -154,7 +152,7 @@
     7: [9.0993,45.5313,9.0933,45.5294,9.0928,45.5264,9.0964,45.524,9.0927,45.5204,9.0989,45.5065,9.0916,45.5071,9.0901,45.4989,9.0836,45.4974,9.079,45.4966,9.0945,45.4865,9.1126,45.4909,9.1182,45.4879,9.1181,45.4849,9.1246,45.486,9.1395,45.4823,9.1577,45.4686,9.1643,45.4681,9.1617,45.4701,9.1653,45.4764,9.1726,45.4811,9.1818,45.482,9.1823,45.4868,9.1778,45.4897,9.1704,45.4914,9.1484,45.5037,9.1482,45.5078,9.1533,45.5101,9.1429,45.5221,9.1348,45.5209,9.1358,45.5243,9.1287,45.525,9.1238,45.5206,9.1129,45.5208,9.109,45.5241,9.1029,45.521,9.1009,45.5259],
     8: [9.1757,45.5356,9.1656,45.5358,9.1585,45.5335,9.1557,45.5288,9.1564,45.5264,9.1526,45.5257,9.151,45.523,9.1539,45.5186,9.1483,45.5186,9.1485,45.5219,9.1431,45.5218,9.1533,45.5101,9.1482,45.5078,9.1484,45.5037,9.1704,45.4914,9.1791,45.4891,9.1823,45.4868,9.1818,45.482,9.1876,45.48,9.1944,45.4795,9.1975,45.481,9.1993,45.4863,9.1914,45.4901,9.1989,45.5034,9.2065,45.5022,9.2226,45.5236,9.2198,45.5268,9.2167,45.5295,9.2061,45.5279,9.2012,45.5299,9.189,45.5271,9.183,45.5343]
   };
-  const api = { DAYS, MONTHS, TICKS, PLAN, PLACES, KW, AC, PRICE, SELL, REAL, VALUE, BACK, START, START_MONEY, CUT, WHO, D, PHASES, GREEN, FILL, RATE, EVENTS, SHARE, GEO,
-    cars, monthOf, dayOf, base, create, change, act, active, wants, serve, look, step, worth, profit };
+  const api = { DAYS, MONTHS, TICKS, PLAN, PLACES, KW, AC, PRICE, SELL, REAL, BACK, START, START_MONEY, CUT, WHO, D, PHASES, GREEN, FILL, RATE, EVENTS, SHARE, GEO,
+    cars, monthOf, dayOf, base, create, change, act, active, wants, serve, look, step, profit };
   if (typeof module !== 'undefined') module.exports = api; else root.Milan = api;
 })(this);
