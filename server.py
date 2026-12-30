@@ -23,6 +23,7 @@ FIELDS = ["Mobility Engineering", "Energy Engineering", "Management Engineering"
           "Computer Science or Data", "Civil or Environmental Engineering", "Architecture or Design", "Economics or Business", "Other"]
 HTML, JS = "text/html; charset=utf-8", "text/javascript; charset=utf-8"
 PAGES = {"/": ("milan.html", HTML), "/demo": ("milan.html", HTML), "/admin": ("admin.html", HTML), "/milan-model.js": ("milan-model.js", JS)}
+EMAIL = re.compile(r"[^@\s<>\"']+@[^@\s<>\"']+\.[^@\s<>\"']{2,}")
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 SCHEMA = """
@@ -92,6 +93,13 @@ def text(b, key, label, most=60):
     if not 1 <= len(v) <= most or any(ord(ch) < 32 or ch in "<>" for ch in v):
         raise Oops(f"Please fill in: {label}.")
     return v
+
+
+def details(b):
+    """The details a player or an admin may change."""
+    if b.get("field") not in FIELDS or b.get("level") not in LEVELS:
+        raise Oops("Please choose an answer in every list.")
+    return (text(b, "first", "first name", 40), text(b, "last", "last name", 40), b["field"], text(b, "university", "university or company", 80), b["level"])
 
 
 def check_pw(b):
@@ -286,8 +294,8 @@ class Web(BaseHTTPRequestHandler):
             board = c.execute("SELECT profit FROM games WHERE official=1 AND contest=? AND complete=1", (contest["n"],)).fetchall()
             players, rank = len(board), 1 + sum(b["profit"] > off["profit"] for b in board)
         return {"first": p["first"], "last": p["last"], "email": p["email"], "status": p["status"], "admin": p["admin"], "university": p["university"],
-                "field": p["field"], "level": p["level"], "practice": {"count": sum(g["mode"] == "practice" for g in rows), "best": max(prac) if prac else None},
-                "contest": {"open": contest["open"], "played": off is not None, "rank": rank, "players": players},
+                "field": p["field"], "level": p["level"], "birth": p["birth"], "gender": p["gender"], "practice": {"count": sum(g["mode"] == "practice" for g in rows), "best": max(prac) if prac else None},
+                "contest": {"open": contest["open"], "played": off is not None, "rank": rank, "players": players, "game": off["id"] if off else None},
                 "going": {"id": going["id"], "mode": going["mode"]} if going else None,
                 "games": [{"id": g["id"], "mode": g["mode"], "at": g["created"], "complete": g["complete"], "profit": g["profit"], "official": g["official"],
                            "result": json.loads(g["result"]) if g["result"] else None} for g in rows if g["finished"]][:60]}
@@ -325,7 +333,7 @@ class Web(BaseHTTPRequestHandler):
             throttle("register", 120, 600)
             first, last = text(b, "first", "first name", 40), text(b, "last", "last name", 40)
             email = str(b.get("email", "")).strip()
-            if len(email) > 120 or not re.fullmatch(r"[^@\s<>\"']+@[^@\s<>\"']+\.[^@\s<>\"']{2,}", email):
+            if len(email) > 120 or not EMAIL.fullmatch(email):
                 raise Oops("Please enter a correct email address.")
             pw = check_pw(b)
             try:
@@ -381,6 +389,20 @@ class Web(BaseHTTPRequestHandler):
             self.erase(c, p["id"])
             return {"ok": True}, ""
         self.allowed(p)
+        if at == ("POST", "/api/profile"):
+            c.execute("UPDATE players SET first=?,last=?,field=?,university=?,level=? WHERE id=?", (*details(b), p["id"]))
+            note(c, p["id"], "changed the profile", f"was {p['first']} {p['last']}, {p['university']}")
+            return {"ok": True}
+        if at == ("POST", "/api/password"):
+            throttle(p["email"].lower())
+            if not hmac.compare_digest(hash_pw(str(b.get("old", ""))[:100], p["salt"]), p["pw"]):
+                FAILS.setdefault(p["email"].lower(), []).append(time.time())
+                raise Oops("The current password is not right.")
+            pw, salt = check_pw(b), secrets.token_bytes(16)
+            c.execute("UPDATE players SET salt=?,pw=? WHERE id=?", (salt, hash_pw(pw, salt), p["id"]))
+            c.execute("DELETE FROM sessions WHERE player=?", (p["id"],))
+            note(c, p["id"], "changed the password")
+            return {"ok": True}, self.login(c, p["id"])
         if at == ("GET", "/api/board/practice") or at == ("GET", "/api/board/contest"):
             return self.board(c, path.rsplit("/", 1)[1], p)
         if at == ("POST", "/api/game/start"):
@@ -467,11 +489,11 @@ class Web(BaseHTTPRequestHandler):
                              "(SELECT COUNT(*) FROM games g WHERE g.player=p.id AND g.finished IS NULL) playing FROM players p ORDER BY p.id DESC").fetchall()
             keep = ("id", "email", "first", "last", "birth", "gender", "field", "university", "level", "status", "admin", "created", "seen", "practised", "best", "contest", "playing")
             contest = setting(c, "contest", {"open": False, "n": 0})
-            return {"players": [{k: r[k] for k in keep} for r in rows], "auto": setting(c, "auto", False), "contest": contest, "you": me["id"]}
+            return {"players": [{k: r[k] for k in keep} for r in rows], "auto": setting(c, "auto", False), "contest": contest, "you": me["id"], "fields": FIELDS, "levels": LEVELS}
         if (method, what) == ("GET", "log"):
             rows = c.execute("SELECT l.at,l.what,l.detail,l.player,p.first,p.last FROM log l LEFT JOIN players p ON p.id=l.player ORDER BY l.id DESC LIMIT 300").fetchall()
             return {"log": [dict(r) for r in rows]}
-        if method == "POST" and what in ("player", "game", "decide", "reset-link", "delete", "auto", "contest"):
+        if method == "POST" and what in ("player", "game", "decide", "reset-link", "delete", "auto", "contest", "edit", "role", "retry", "delete-game"):
             if what == "auto":
                 put(c, "auto", b.get("on") is True)
                 return {"ok": True}
@@ -489,6 +511,13 @@ class Web(BaseHTTPRequestHandler):
                 note(c, me["id"], "contest", f"number {k['n']}, {'open' if k['open'] else 'closed'}")
                 return {"ok": True, "contest": k}
             pid = b.get("id") if type(b.get("id")) is int else 0
+            if what == "delete-game":
+                g = c.execute("SELECT * FROM games WHERE id=?", (pid,)).fetchone()
+                if not g:
+                    raise Oops("Game not found.", 404)
+                c.execute("DELETE FROM games WHERE id=?", (pid,))
+                note(c, g["player"], "a game was deleted", f"{g['mode']}, profit {round(g['profit'] or 0)}k, by {me['first']}")
+                return {"ok": True}
             if what == "game":
                 g = c.execute("SELECT * FROM games WHERE id=?", (pid,)).fetchone()
                 if not g:
@@ -501,13 +530,34 @@ class Web(BaseHTTPRequestHandler):
                 return {"games": [{k: g[k] for k in ("id", "mode", "official", "created", "finished", "complete", "tick", "profit")} | {"actions": len(json.loads(g["actions"]))}
                                   for g in c.execute("SELECT * FROM games WHERE player=? ORDER BY id DESC LIMIT 300", (pid,))],
                         "log": [dict(r) for r in c.execute("SELECT at,what,detail FROM log WHERE player=? ORDER BY id DESC LIMIT 300", (pid,))]}
-            if q["id"] == me["id"] and what in ("decide", "delete"):
+            if q["id"] == me["id"] and what in ("decide", "delete", "role"):
                 raise Oops("You cannot do this to your own account.")
             if what == "decide":
                 if b.get("status") not in ("approved", "rejected", "waiting"):
                     raise Oops("Unknown answer.")
                 c.execute("UPDATE players SET status=? WHERE id=?", (b["status"], pid))
                 note(c, pid, b["status"], f"by {me['first']}")
+                return {"ok": True}
+            if what == "edit":
+                email = str(b.get("email", "")).strip()
+                if len(email) > 120 or not EMAIL.fullmatch(email):
+                    raise Oops("Please enter a correct email address.")
+                try:
+                    c.execute("UPDATE players SET first=?,last=?,field=?,university=?,level=?,email=? WHERE id=?", (*details(b), email, pid))
+                except sqlite3.IntegrityError:
+                    raise Oops("Another account has this email.", 409)
+                note(c, pid, "details changed", f"by {me['first']}")
+                return {"ok": True}
+            if what == "role":
+                on = b.get("admin") is True
+                c.execute("UPDATE players SET admin=?,status=CASE WHEN ? THEN 'approved' ELSE status END WHERE id=?", (int(on), on, pid))
+                note(c, pid, "is an admin now" if on else "is no admin any more", f"by {me['first']}")
+                return {"ok": True}
+            if what == "retry":                              # the contest game stays in the log but does not count
+                n = c.execute("UPDATE games SET official=0 WHERE player=? AND official=1 AND contest=?", (pid, setting(c, "contest", {"n": 0})["n"])).rowcount
+                if not n:
+                    raise Oops("This player has not played the contest.", 409)
+                note(c, pid, "may play the contest again", f"by {me['first']}")
                 return {"ok": True}
             if what == "reset-link":
                 t = secrets.token_urlsafe(24)
