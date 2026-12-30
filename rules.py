@@ -12,7 +12,7 @@ PEOPLE = [(97930, 208503, 15340, 55000, 90000), (162228, 89669, 3833, 0, 320000)
 NAMES = ["Duomo", "Centrale", "Città Studi", "Porta Romana", "Bocconi", "Navigli", "San Siro", "CityLife", "Garibaldi", "Bovisa", "Linate"]
 KW, AC = [7, 11, 22, 50, 150, 300], 3
 PRICE, SELL, REAL = [6, 7, 8, 40, 80, 120], [.66, .66, .66, .71, .79, .79], [7, 10, 14, 45, 110, 170]
-BACK, MOBILE, SHARE = .5, 2, .08
+BACK, SHARE = .5, .08
 EV_START, EV_END, CITY, FLEET = 52000, 69000, 1407044, 710000
 START_MONEY, CUT = 2500, .2
 START = START_MONEY * (1 - CUT)
@@ -88,11 +88,11 @@ def wants(m, events):
     return all_ph
 
 
-def serve(want3, i, n, mobile, off):
+def serve(want3, i, n, off):
     good = want_all = euro = 0
     for ph in range(3):
         ln = PHASE[ph] / 28
-        left = [(0 if off else x) + (MOBILE if mobile and k == 4 else 0) for k, x in enumerate(n)]
+        left = [0 if off else x for x in n]
         for w in WHO:
             d, want = D[w], want3[ph][i][w]
             rest, ac, dc = want, want * d["ac"], want * d["dc"]
@@ -120,16 +120,15 @@ class Bad(Exception):
 
 
 def replay(actions, events, upto=TICKS):
-    """Play a saved game again. An action is [tick, area, kind, number]; tick -1 means planning, kind 6 is the mobile charger."""
+    """Play a saved game again. An action is [tick, area, kind, number]; tick -1 means planning, kind 6 is an old one that does nothing any more."""
     n, money, invested, income, good, want = [[0] * 6 for _ in range(11)], START, 0, 0, 0, 0
-    mobile, at, dt = -1, 0, 365 / TICKS
+    at, dt = 0, 365 / TICKS
     wkey, want3, keys, now = None, None, [None] * 11, [None] * 11
 
     def act(a, live):
-        nonlocal money, invested, mobile
+        nonlocal money, invested
         _, i, k, d = a
         if k == 6:
-            mobile = i
             return
         if d > 0:
             c = PRICE[k] * d
@@ -158,10 +157,10 @@ def replay(actions, events, upto=TICKS):
             wkey, want3 = wk, wants(m, on)
         e_all = 0
         for i in range(11):
-            key = (wk, tuple(n[i]), mobile == i)
+            key = (wk, tuple(n[i]))
             if key != keys[i]:
                 keys[i] = key
-                now[i] = serve(want3, i, n[i], mobile == i, any(e.get("off") and i in e["at"] for e in on))
+                now[i] = serve(want3, i, n[i], any(e.get("off") and i in e["at"] for e in on))
             g, w, eu = now[i]
             e_all += eu * dt / 1000
             good += g * dt

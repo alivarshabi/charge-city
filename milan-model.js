@@ -26,7 +26,6 @@
   const KW = [7, 11, 22, 50, 150, 300], AC = 3;                                // the first three are AC
   const PRICE = [6, 7, 8, 40, 80, 120], SELL = [.66, .66, .66, .71, .79, .79], REAL = [7, 10, 14, 45, 110, 170];
   const BACK = .5;                      // what you get back for a charger you remove during the year
-  const MOBILE = 2;                     // the mobile charger: two DC 150 points with their own battery
 
   // Drivers. kwh: energy they want. stay: hours parked. Averages of public charging in Europe, rounded.
   // hours: how long in a day such drivers come. ac, dc: share who accept this kind of charger (estimate).
@@ -75,7 +74,7 @@
   }
 
   function create(events) {
-    return { tick: 0, live: false, money: START_MONEY * (1 - CUT), n: PLACES.map(() => [0, 0, 0, 0, 0, 0]), mobile: -1, events: events || EVENTS,
+    return { tick: 0, live: false, money: START_MONEY * (1 - CUT), n: PLACES.map(() => [0, 0, 0, 0, 0, 0]), events: events || EVENTS,
       invested: 0, income: 0, good: 0, want: 0, months: MONTHS.map(() => ({ invested: 0, earned: 0, good: 0, want: 0 })),
       earned: PLACES.map(() => 0), miss: PLACES.map(() => Object.fromEntries(WHO.map(w => [w, 0]))), now: PLACES.map(() => null), key: PLACES.map(() => ''), want3: null, wkey: '' };
   }
@@ -88,8 +87,8 @@
     else { if (s.n[i][k] + d < 0) return false; const c = PRICE[k] * -d * (s.live ? BACK : 1); s.money += c; s.invested -= c; if (m >= 0) s.months[m].invested -= c; }
     s.n[i][k] += d; return true;
   }
-  // an action is [tick, area, kind, number]; kind 6 moves the mobile charger
-  function act(s, a) { if (a[2] === 6) { s.mobile = a[1]; return true; } return change(s, a[1], a[2], a[3]); }
+  // an action is [tick, area, kind, number]; kind 6 is an old one that does nothing any more
+  function act(s, a) { return a[2] === 6 || change(s, a[1], a[2], a[3]); }
 
   const activeAt = (e, day) => day >= e.from && day < e.to;
   const active = (s, e) => activeAt(e, dayOf(s.tick));
@@ -107,10 +106,10 @@
     });
   }
   // how one area does in a normal week of this moment
-  function serve(want3, i, n, mobile, off) {
+  function serve(want3, i, n, off) {
     const r = { good: 0, want: 0, euro: 0, who: {}, use: PHASES.map(() => [0, 0, 0, 0, 0, 0]) }; for (const w of WHO) r.who[w] = [0, 0, 0];
     for (let ph = 0; ph < 3; ph++) {
-      const len = PHASES[ph][1] / WEEK, have = n.map((x, k) => (off ? 0 : x) + (mobile && k === 4 ? MOBILE : 0)), left = have.slice();
+      const len = PHASES[ph][1] / WEEK, have = n.map(x => off ? 0 : x), left = have.slice();
       for (const w of WHO) {
         const want = want3[ph][i][w]; let rest = want, ac = want * D[w].ac, dc = want * D[w].dc;
         for (const k of ORDER[w]) {
@@ -129,8 +128,8 @@
     const day = dayOf(s.tick), m = monthOf(day)[0], on = s.events.filter(e => activeAt(e, day)), wk = m + '|' + on.map(e => e.id).join();
     if (wk !== s.wkey) { s.wkey = wk; s.want3 = wants(m, on); }
     for (let i = 0; i < PLACES.length; i++) {
-      const key = wk + '|' + s.n[i].join() + '|' + (s.mobile === i);
-      if (key !== s.key[i]) { s.key[i] = key; s.now[i] = serve(s.want3, i, s.n[i], s.mobile === i, on.some(e => e.off && e.at.includes(i))); }
+      const key = wk + '|' + s.n[i].join();
+      if (key !== s.key[i]) { s.key[i] = key; s.now[i] = serve(s.want3, i, s.n[i], on.some(e => e.off && e.at.includes(i))); }
     }
     return m;
   }
