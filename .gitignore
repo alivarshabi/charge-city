@@ -1,4 +1,6 @@
-players.db*
+*.db*
+mail.json
+players*.csv
 results*.csv
 __pycache__/
 .DS_Store

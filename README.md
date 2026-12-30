@@ -1,10 +1,12 @@
-# Charge City
+# Milan 2030
 
-A web game about placing electric car chargers. Everything in it is synthetic: the city, the demand and the numbers.
+A web game about electric car chargers. You run a charging company in Milan for one year: 3 minutes to plan, then one minute for each month. The highest profit wins.
 
-## Milan 2030 (prototype)
+- 3D map with the real borders of Milan's 9 Municipi, plus Bovisa and Linate
+- Accounts that an admin approves, practice games, one contest game per player, live ranking
+- Every action is logged, and the server plays each game again with its own rules, so results cannot be made up
 
-The next version of the game, at `/demo`: run Milan's chargers for one year on a 3D map. Files: `milan.html` (page) and `milan-model.js` (rules). The map is the real shape of Milan's 9 Municipi (City of Milan open data, CC BY). Residents and jobs are official figures; students, travellers and electric cars are estimates; driver behaviour, market share, parking places and the size of the crises are invented. Every source is named in `milan-model.js` and in the game.
+Residents, jobs and borders: City of Milan open data (CC BY). Students, travellers and electric cars are estimates. Driver behaviour, market share and all crises are invented. Every source is named in `milan-model.js` and in the game.
 
 ## Start
 
@@ -14,21 +16,13 @@ You need Python 3.9 or newer. Nothing else to install.
 - Mac: run `sh start-mac.command` in this folder
 - Any system: `python server.py`
 
-Then open http://localhost:8000. That address works only on your own computer.
+Open http://localhost:8000 and create an account. Then make yourself the admin: `python server.py --make-admin YOUR@EMAIL`. The admin panel is at `/admin`.
 
-## Put it online with a permanent link (free)
+## Put it online (PythonAnywhere)
 
-GitHub stores the code, but GitHub Pages cannot run it, because the game needs a Python server. PythonAnywhere can.
-
-1. Create a free Beginner account at https://www.pythonanywhere.com. Your username becomes part of the link.
-2. Open **Consoles**, start **Bash**, and run:
-
-   ```
-   git clone https://github.com/alivarshabi/charge-city.git
-   ```
-
-3. Open **Web**, choose **Add a new web app**, then **Manual configuration**, and pick the newest Python version.
-4. On the Web page, open the **WSGI configuration file**. Delete everything in it and paste (use your own PythonAnywhere name):
+1. Create an account at https://www.pythonanywhere.com and run in a Bash console: `git clone https://github.com/alivarshabi/charge-city.git`
+2. **Web**, **Add a new web app**, **Manual configuration**, newest Python version.
+3. Replace everything in the **WSGI configuration file** (use your own name):
 
    ```python
    import sys
@@ -36,37 +30,24 @@ GitHub stores the code, but GitHub Pages cannot run it, because the game needs a
    from hosting import application
    ```
 
-5. Save, go back to **Web**, turn on **Force HTTPS** and press **Reload**.
+4. Turn on **Force HTTPS** and press **Reload**. On the free plan the app stops after one month unless you renew it on the Web page.
 
-The game is now at `https://YOUR-USERNAME.pythonanywhere.com`. On the free plan the web app stops after one month unless you renew it on the Web page.
+Update: `cd ~/charge-city && git pull`, then **Reload** on the Web page. Players and results are kept.
 
-To update the game later: `cd ~/charge-city && git pull` in the Bash console, then **Reload**. Players and scores are kept.
-To save results: `cd ~/charge-city && python3 server.py --export results.csv`, then download the file under **Files**.
+## Files
 
-## Or share it from your own computer
+| File | What it is |
+|---|---|
+| `milan.html` | the game |
+| `admin.html` | the admin panel |
+| `milan-model.js` | rules and data for the page |
+| `rules.py` | the same rules for the server, and the crises |
+| `server.py`, `hosting.py` | server for your computer, and for a web host |
+| `milan-2030-data.xlsx` | the facts from the game for players who want to prepare |
+| `test_rules.py` | checks that both rule files agree (needs Node.js) |
 
-Keep the game running, then open a second window:
+If you change a number, change it in `milan-model.js` and `rules.py`, then run `python3 test_rules.py`.
 
-- Windows: double-click `share-windows.bat` (it installs cloudflared the first time)
-- Mac: `brew install cloudflared`, then `sh share-mac.command`
+## Players' data
 
-It prints an address like `https://some-words.trycloudflare.com`. Send that one.
-
-- The link works while your computer is on, awake and both windows are open.
-- The link is different every time you start it.
-- Cloudflare offers these links for testing. For a real event, move the game to a server.
-
-Same Wi-Fi only, without Cloudflare: `python server.py --lan`, then share `http://YOUR-IP:8000`.
-
-## Results
-
-- `python server.py --export results.csv` saves scores, planning time and feedback.
-- `python server.py --new-password NAME` if a player forgets a password.
-- `python server.py --delete-all` erases everybody.
-
-Accounts are stored in `players.db` in this folder. Passwords are stored hashed. Do not share that file.
-
-## Change the game
-
-- Time limits: `YEAR_SECONDS` in `server.py`
-- Prices, budget and cost weights: top of `engine.py`. The prices are also at the top of the script in `index.html`, so change both.
+Accounts and games are in `milan.db` in this folder. Passwords are stored hashed. Never upload this file. Players can delete their account themselves; admins can export everything as CSV in the panel or with `python server.py --export players.csv`. `python server.py --delete-all` erases everybody.

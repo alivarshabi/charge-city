@@ -4,11 +4,7 @@ from http.client import responses
 
 import server
 
-_c = server.db()
-_c.executescript(server.SCHEMA)
-_c.close()
-for _city in server.E.CITIES.values():
-    _city.benchmark()
+server.setup()
 
 
 class Call(server.Web):

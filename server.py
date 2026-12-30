@@ -1,39 +1,53 @@
-"""Charge City server. Needs only Python 3.9 or newer, nothing to install.
+"""Milan 2030 server. Needs only Python 3.9 or newer, nothing to install.
 
-  python server.py                         start on http://localhost:8000
-  python server.py --lan                   also reachable from the same Wi-Fi
-  python server.py --export results.csv    save all results to a file
-  python server.py --new-password NAME     give a player a new password
-  python server.py --delete-all            erase all players and results
+  python server.py                       start on http://localhost:8000
+  python server.py --lan                 also reachable from the same Wi-Fi
+  python server.py --make-admin EMAIL    make this player an admin (after signing up)
+  python server.py --export players.csv  save players and results to a file
+  python server.py --delete-all          erase all players and results
 """
-import argparse, csv, hashlib, hmac, json, os, re, secrets, sqlite3, sys, time
+import argparse, csv, hashlib, hmac, io, json, os, re, secrets, sqlite3, sys, time
+from datetime import date
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import engine as E
+import rules as R
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DB = os.environ.get("CHARGE_DB", os.path.join(HERE, "players.db"))
-YEAR_SECONDS = {1: 180, 2: 120, 3: 120}     # change the time limits here
-GRACE = 8                                   # seconds allowed for a slow connection
-FIELDS = ["Mobility", "Energy", "Management", "Computer science or data", "Other engineering", "Design or architecture", "Other"]
+DB = os.environ.get("CHARGE_DB", os.path.join(HERE, "milan.db"))
 SESSION_DAYS = 30
-PAGES = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
-         "/demo": ("milan.html", "text/html; charset=utf-8"), "/milan-model.js": ("milan-model.js", "text/javascript; charset=utf-8")}
+SLOW = 60                       # seconds: an action may reach the server this late (bad connection)
+GENDERS = ["Woman", "Man", "Prefer not to answer"]
+LEVELS = ["Bachelor", "Master", "PhD", "Working", "Other"]
+FIELDS = ["Mobility Engineering", "Energy Engineering", "Management Engineering", "Electrical Engineering", "Mechanical Engineering",
+          "Computer Science or Data", "Civil or Environmental Engineering", "Architecture or Design", "Economics or Business", "Other"]
+HTML, JS = "text/html; charset=utf-8", "text/javascript; charset=utf-8"
+PAGES = {"/": ("milan.html", HTML), "/demo": ("milan.html", HTML), "/admin": ("admin.html", HTML), "/milan-model.js": ("milan-model.js", JS)}
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS players(id INTEGER PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, field TEXT, salt BLOB, pw BLOB, created REAL);
+CREATE TABLE IF NOT EXISTS players(id INTEGER PRIMARY KEY, email TEXT UNIQUE COLLATE NOCASE, first TEXT, last TEXT, birth TEXT, gender TEXT,
+  field TEXT, university TEXT, level TEXT, salt BLOB, pw BLOB, status TEXT, admin INTEGER DEFAULT 0, created REAL, seen REAL, reset TEXT, reset_until REAL);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, player INTEGER, expires REAL);
-CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY, player INTEGER, mode TEXT, official INTEGER, state TEXT, score INTEGER,
-  started REAL, finished REAL, play_seconds REAL DEFAULT 0, fun INTEGER, clear INTEGER, comment TEXT);
-CREATE UNIQUE INDEX IF NOT EXISTS one_official ON games(player) WHERE official=1;
+CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY, player INTEGER, mode TEXT, official INTEGER DEFAULT 0, contest INTEGER, events TEXT, actions TEXT DEFAULT '[]',
+  created REAL, go REAL, tick INTEGER DEFAULT 0, live REAL DEFAULT 0, finished REAL, complete INTEGER, profit REAL, result TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS one_official ON games(player,contest) WHERE official=1;
+CREATE INDEX IF NOT EXISTS by_player ON games(player);
+CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at REAL, player INTEGER, what TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 """
 
 
 def db():
-    c = sqlite3.connect(DB, timeout=10, isolation_level=None)
+    c = sqlite3.connect(DB, timeout=15, isolation_level=None)
     c.row_factory = sqlite3.Row
     return c
+
+
+def setup():
+    c = db()
+    c.executescript(SCHEMA)
+    c.close()
 
 
 def hash_pw(pw, salt):
@@ -42,6 +56,19 @@ def hash_pw(pw, salt):
 
 def token_id(t):
     return hashlib.sha256(t.encode()).hexdigest()
+
+
+def setting(c, key, default=None):
+    r = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return json.loads(r["value"]) if r else default
+
+
+def put(c, key, value):
+    c.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
+
+
+def note(c, player, what, detail=""):
+    c.execute("INSERT INTO log(at,player,what,detail) VALUES(?,?,?,?)", (time.time(), player, what, str(detail)[:300]))
 
 
 class Oops(Exception):
@@ -53,119 +80,108 @@ class Oops(Exception):
 FAILS = {}
 
 
-def throttle(name):
+def throttle(key, most=10, span=300):
     now = time.time()
-    FAILS[name] = [t for t in FAILS.get(name, []) if now - t < 300]
-    if len(FAILS[name]) >= 10:
-        raise Oops("Too many tries. Wait five minutes and try again.", 429)
+    FAILS[key] = [t for t in FAILS.get(key, []) if now - t < span]
+    if len(FAILS[key]) >= most:
+        raise Oops("Too many tries. Wait a few minutes and try again.", 429)
 
 
-# ---------- game state ----------
-
-def fresh_state(mode):
-    city = E.CITIES[mode]
-    s = {"year": 1, "phase": "plan", "coins": E.COINS_PER_YEAR, "stations": city.start, "known": city.first_known(),
-         "results": [], "deadline": None, "opened": time.time()}
-    if mode == "ranked":
-        s["deadline"] = time.time() + YEAR_SECONDS[1]
-    return s
+def text(b, key, label, most=60):
+    v = re.sub(r"\s+", " ", str(b.get(key, ""))).strip()
+    if not 1 <= len(v) <= most or any(ord(ch) < 32 or ch in "<>" for ch in v):
+        raise Oops(f"Please fill in: {label}.")
+    return v
 
 
-def load(row):
-    s = json.loads(row["state"])
-    s["stations"] = {int(k): v for k, v in s["stations"].items()}
-    s["known"] = {int(k): v for k, v in s["known"].items()}
-    return s
+def check_pw(b):
+    pw = str(b.get("password", ""))
+    if not 8 <= len(pw) <= 100:
+        raise Oops("The password needs at least 8 characters.")
+    if pw != str(b.get("password2", "")):
+        raise Oops("The two passwords are not the same.")
+    return pw
 
 
-def default_guess(city, s, i):
-    return s["known"][i][1] if i in s["known"] else round(city.clue[i] * E.GROWTH ** (s["year"] - 1))
+# ---------- games ----------
+
+def tick_now(g, now=None):
+    """The second of the year this game has reached. -1 while planning."""
+    if g["go"] is None:
+        return -1
+    return max(0, min(R.TICKS, int((now or time.time()) - g["go"])))
 
 
-def view(row):
-    """What the player may see. Hidden demand never leaves the server."""
-    s, mode = load(row), row["mode"]
-    city, y = E.CITIES[mode], s["year"]
-    tiles = []
-    for i in range(E.N):
-        mid = city.clue[i] * E.GROWTH ** (y - 1)
-        tiles.append({"name": city.names[i], "type": city.types[i], "ev": city.ev[i], "station": s["stations"].get(i),
-                      "known": s["known"].get(i), "typical": [max(1, round(mid * .7)), round(mid * 1.4)],
-                      "guess": default_guess(city, s, i)})
-    out = {"id": row["id"], "mode": mode, "official": row["official"], "city": city.name, "years": city.years, "year": y,
-           "phase": s["phase"], "coins": s["coins"], "tiles": tiles, "focus": city.focus[y - 1], "results": s["results"],
-           "seconds": None if s["deadline"] is None else max(0, s["deadline"] - time.time())}
-    if s["phase"] == "done":
-        _, algo = city.benchmark()
-        out.update(score=row["score"], total=sum(sum(r["costs"].values()) for r in s["results"]),
-                   algorithm={"total": algo["total"], "stations": algo["stations"],
-                              "costs": {k: sum(p[k] for p in algo["years"]) for k in algo["years"][0]}},
-                   rated=row["fun"] is not None)
-    return out
+def start_clock(c, g, now):
+    """Planning ends after three minutes, whether the player is there or not."""
+    if g["go"] is None and now >= g["created"] + R.PLAN:
+        c.execute("UPDATE games SET go=? WHERE id=?", (g["created"] + R.PLAN, g["id"]))
+        g = c.execute("SELECT * FROM games WHERE id=?", (g["id"],)).fetchone()
+    return g
 
 
-def run_year(c, row, body):
-    s, city = load(row), E.CITIES[row["mode"]]
-    y, now = s["year"], time.time()
-    if s["phase"] != "plan" or body.get("year") != y:
-        raise Oops("This year has already been played.", 409)
-    late = s["deadline"] is not None and now > s["deadline"] + GRACE
-    given = {} if late else body.get("guesses") or {}
-    guesses = {}
-    for i in city.focus[y - 1]:
-        g = given.get(str(i), default_guess(city, s, i))
-        if isinstance(g, bool) or not isinstance(g, int) or not 0 <= g <= 99:
-            raise Oops("A guess must be a whole number from 0 to 99.")
-        guesses[i] = g
-    builds = [] if late else body.get("builds") or []
-    if not isinstance(builds, list) or len(builds) > 60:
-        raise Oops("That building plan is not valid.")
-    st, coins, spent = s["stations"], s["coins"], 0
-    for b in builds:
-        if not (isinstance(b, list) and len(b) == 2 and isinstance(b[0], int) and 0 <= b[0] < E.N and b[1] in E.CHARGER):
-            raise Oops("That building plan is not valid.")
-        if not E.can_build(st, b[0], b[1], coins):
-            raise Oops("That plan costs more coins than you have, or a site is full.")
-        p = E.price(st, *b)
-        coins, spent, st = coins - p, spent + p, E.with_charger(st, *b)
-    costs, unserved, flows = E.year_costs(city, y, st, spent, guesses)
-    city.learn(s["known"], st, y)
-    s["results"].append({"year": y, "costs": costs, "unserved": unserved, "total_cars": sum(city.demand[y]), "flows": flows,
-                         "spent": spent, "late": late, "guesses": [[i, guesses[i], city.demand[y][i]] for i in guesses]})
-    s.update(stations=st, coins=coins)
-    limit = now if s["deadline"] is None else min(now, s["deadline"])
-    secs = row["play_seconds"] + max(0, limit - s["opened"])
-    score = finished = None
-    if y == city.years:
-        s["phase"], finished = "done", now
-        score = city.score(sum(sum(r["costs"].values()) for r in s["results"]))
-    else:
-        s["phase"] = "review"
-    s["deadline"] = None
-    c.execute("UPDATE games SET state=?,score=?,finished=?,play_seconds=? WHERE id=?", (json.dumps(s), score, finished, secs, row["id"]))
+def close_game(c, g, tick):
+    """Play the saved actions again with the server's own rules and store that result."""
+    try:
+        r = R.replay(json.loads(g["actions"]), json.loads(g["events"]), tick)
+    except R.Bad:                                   # cannot happen with actions that were checked before
+        r = {"profit": 0, "invested": 0, "income": 0, "money": 0, "served": 0, "chargers": []}
+    full = tick >= R.TICKS
+    c.execute("UPDATE games SET finished=?,complete=?,tick=?,profit=?,live=?,result=? WHERE id=? AND finished IS NULL",
+              (time.time(), int(full), tick, r["profit"], r["profit"], json.dumps(r), g["id"]))
+    note(c, g["player"], "finished a game" if full else "stopped a game", f"{g['mode']}, profit {round(r['profit'])}k")
+    return r
 
 
-def next_year(c, row):
-    s = load(row)
-    if s["phase"] != "review":
-        raise Oops("There is no next year to start.", 409)
-    s["year"] += 1
-    s.update(phase="plan", coins=s["coins"] + E.COINS_PER_YEAR, opened=time.time())
-    if row["mode"] == "ranked":
-        s["deadline"] = time.time() + YEAR_SECONDS[s["year"]]
-    c.execute("UPDATE games SET state=? WHERE id=?", (json.dumps(s), row["id"]))
+def sweep(c):
+    """Close games whose year is over but whose player went away."""
+    now = time.time()
+    for g in c.execute("SELECT * FROM games WHERE finished IS NULL AND COALESCE(go,created+?)<?", (R.PLAN, now - R.TICKS - SLOW)).fetchall():
+        close_game(c, start_clock(c, g, now), R.TICKS)
+
+
+def view(g, now):
+    return {"id": g["id"], "mode": g["mode"], "official": g["official"], "events": json.loads(g["events"]), "actions": json.loads(g["actions"]),
+            "plan": max(0, g["created"] + R.PLAN - now) if g["go"] is None else 0, "since": None if g["go"] is None else now - g["go"],
+            "finished": g["finished"] is not None}
+
+
+def check_actions(g, new, now):
+    """Accept only actions that are possible, in order, and not older than the connection allows."""
+    if not isinstance(new, list) or len(new) > 400:
+        raise Oops("Those actions are not valid.")
+    old, t_now = json.loads(g["actions"]), tick_now(g, now)
+    if len(old) + len(new) > 5000:
+        raise Oops("Too many actions in one game.")
+    last = old[-1][0] if old else -1
+    for a in new:
+        if not (isinstance(a, list) and len(a) == 4 and all(type(x) is int for x in a)):
+            raise Oops("Those actions are not valid.")
+        t, i, k, d = a
+        if not (last <= t < R.TICKS and 0 <= i < 11 and 0 <= k <= 6 and d and -500 <= d <= 500):
+            raise Oops("Those actions are not valid.", 409)
+        if t > t_now + 3 or (t_now >= 0 and t < t_now - SLOW):
+            raise Oops("The connection was lost for too long.", 409)
+        last = t
+    allofit = old + new
+    if new:
+        try:
+            R.replay(allofit, json.loads(g["events"]), max(0, min(R.TICKS, last + 1)))
+        except R.Bad:
+            raise Oops("That was not possible.", 409)
+    return allofit
 
 
 # ---------- web ----------
 
 class Web(BaseHTTPRequestHandler):
-    server_version, sys_version = "ChargeCity", ""
+    server_version, sys_version = "Milan2030", ""
     timeout = 30
 
     def log_message(self, *a):
         pass
 
-    def send(self, code, data, kind="application/json; charset=utf-8", cookie=None):
+    def send(self, code, data, kind="application/json; charset=utf-8", cookie=None, name=None):
         raw = data if isinstance(data, bytes) else json.dumps(data).encode()
         self.send_response(code)
         self.send_header("Content-Type", kind)
@@ -174,16 +190,18 @@ class Web(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        if name:
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
         if cookie is not None:
             safe = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
             age = SESSION_DAYS * 86400 if cookie else 0
-            self.send_header("Set-Cookie", f"cc={cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}{safe}")
+            self.send_header("Set-Cookie", f"m30={cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}{safe}")
         self.end_headers()
         self.wfile.write(raw)
 
     def token(self):
         try:
-            m = SimpleCookie(self.headers.get("Cookie", "")).get("cc")
+            m = SimpleCookie(self.headers.get("Cookie", "")).get("m30")
         except Exception:
             m = None
         return m.value if m else ""
@@ -193,11 +211,18 @@ class Web(BaseHTTPRequestHandler):
                       (token_id(self.token()), time.time())).fetchone()
         if need and not p:
             raise Oops("Please log in first.", 401)
+        if p and time.time() - (p["seen"] or 0) > 60:
+            c.execute("UPDATE players SET seen=? WHERE id=?", (time.time(), p["id"]))
         return p
 
+    def login(self, c, pid):
+        t = secrets.token_urlsafe(32)
+        c.execute("DELETE FROM sessions WHERE expires<?", (time.time(),))
+        c.execute("INSERT INTO sessions VALUES(?,?,?)", (token_id(t), pid, time.time() + SESSION_DAYS * 86400))
+        return t
+
     def handle_api(self, method):
-        cookie, body = None, {}
-        c = db()
+        cookie, body, c = None, {}, db()
         try:
             if method == "POST":
                 if "application/json" not in self.headers.get("Content-Type", ""):
@@ -206,7 +231,7 @@ class Web(BaseHTTPRequestHandler):
                     size = int(self.headers.get("Content-Length", 0))
                 except ValueError:
                     raise Oops("Bad request.")
-                if not 0 <= size <= 20_000:
+                if not 0 <= size <= 60_000:
                     raise Oops("That is too much data.", 413)
                 try:
                     body = json.loads(self.rfile.read(size) or b"{}")
@@ -214,7 +239,15 @@ class Web(BaseHTTPRequestHandler):
                     raise Oops("Bad request.")
                 if not isinstance(body, dict):
                     raise Oops("Bad request.")
-            out = self.route(c, method, self.path.split("?")[0], body)
+            path = self.path.split("?")[0]
+            if method == "GET" and path == "/api/admin/export":
+                self.admin(c)
+                return self.send(200, export_text(c).encode("utf-8-sig"), "text/csv; charset=utf-8", name="milan-2030-players.csv")
+            if method == "GET" and path == "/api/data.xlsx":
+                self.allowed(self.player(c))
+                with open(os.path.join(HERE, "milan-2030-data.xlsx"), "rb") as f:
+                    return self.send(200, f.read(), XLSX, name="milan-2030-data.xlsx")
+            out = self.route(c, method, path, body)
             if isinstance(out, tuple):
                 out, cookie = out
             self.send(200, out, cookie=cookie)
@@ -230,109 +263,266 @@ class Web(BaseHTTPRequestHandler):
         finally:
             c.close()
 
-    def me(self, c, p):
-        games = c.execute("SELECT * FROM games WHERE player=? ORDER BY id DESC", (p["id"],)).fetchall()
-        official = next((g for g in games if g["official"]), None)
-        open_game = next((g for g in games if g["finished"] is None), None)
-        return {"name": p["name"], "field": p["field"], "best": official["score"] if official else None,
-                "official_used": official is not None, "practised": any(g["mode"] == "practice" for g in games),
-                "open": open_game["mode"] if open_game else None}
+    def allowed(self, p):
+        if p["status"] != "approved":
+            raise Oops("Your account is waiting for approval.", 403)
 
-    def login(self, c, pid):
-        t = secrets.token_urlsafe(32)
-        c.execute("DELETE FROM sessions WHERE expires<?", (time.time(),))
-        c.execute("INSERT INTO sessions VALUES(?,?,?)", (token_id(t), pid, time.time() + SESSION_DAYS * 86400))
-        return t
+    def admin(self, c):
+        p = self.player(c)
+        if not p["admin"]:
+            raise Oops("Only for admins.", 403)
+        return p
+
+    def me(self, c, p):
+        contest = setting(c, "contest", {"open": False, "n": 0})
+        rows = c.execute("SELECT * FROM games WHERE player=? ORDER BY id DESC", (p["id"],)).fetchall()
+        done = [g for g in rows if g["complete"]]
+        prac = [g["profit"] for g in done if g["mode"] == "practice"]
+        off = next((g for g in rows if g["official"] and g["contest"] == contest["n"]), None)
+        now = time.time()
+        going = next((g for g in rows if g["finished"] is None and now < (g["go"] or g["created"] + R.PLAN) + R.TICKS), None)
+        rank = players = None
+        if off and off["complete"]:
+            board = c.execute("SELECT profit FROM games WHERE official=1 AND contest=? AND complete=1", (contest["n"],)).fetchall()
+            players, rank = len(board), 1 + sum(b["profit"] > off["profit"] for b in board)
+        return {"first": p["first"], "last": p["last"], "email": p["email"], "status": p["status"], "admin": p["admin"], "university": p["university"],
+                "field": p["field"], "level": p["level"], "practice": {"count": sum(g["mode"] == "practice" for g in rows), "best": max(prac) if prac else None},
+                "contest": {"open": contest["open"], "played": off is not None, "rank": rank, "players": players},
+                "going": {"id": going["id"], "mode": going["mode"]} if going else None,
+                "games": [{"id": g["id"], "mode": g["mode"], "at": g["created"], "complete": g["complete"], "profit": g["profit"], "official": g["official"],
+                           "result": json.loads(g["result"]) if g["result"] else None} for g in rows if g["finished"]][:60]}
+
+    def board(self, c, mode, me):
+        sweep(c)
+        contest = setting(c, "contest", {"open": False, "n": 0})
+        now, rows = time.time(), {}
+        if mode == "contest":
+            q = c.execute("SELECT g.*,p.first,p.last,p.university FROM games g JOIN players p ON p.id=g.player WHERE g.official=1 AND g.contest=? "
+                          "AND p.status='approved' AND (g.complete=1 OR g.finished IS NULL)", (contest["n"],))
+        else:
+            q = c.execute("SELECT g.*,p.first,p.last,p.university FROM games g JOIN players p ON p.id=g.player WHERE g.mode='practice' "
+                          "AND p.status='approved' AND (g.complete=1 OR (g.finished IS NULL AND g.created>?))", (now - R.PLAN - R.TICKS - SLOW,))
+        for g in q:
+            live = g["finished"] is None
+            # best finished game counts; a game that is running now is shown on its own line
+            key = (g["player"], live)
+            v = g["live"] if live else g["profit"]
+            if key not in rows or v > rows[key]["profit"] or (live and g["id"] > rows[key]["id"]):
+                rows[key] = {"id": g["id"], "name": f"{g['first']} {g['last']}", "university": g["university"], "profit": v, "live": live,
+                             "tick": tick_now(g, now) if live else R.TICKS, "you": bool(me and me["id"] == g["player"])}
+        out = sorted(rows.values(), key=lambda r: -r["profit"])
+        for n, r in enumerate(out, 1):
+            r["rank"] = n
+            del r["id"]
+        return {"rows": [r for r in out if r["rank"] <= 100 or r["you"]], "open": contest["open"]}
 
     def route(self, c, method, path, b):
-        if (method, path) == ("GET", "/api/me"):
+        at = (method, path)
+        if at == ("GET", "/api/me"):
             p = self.player(c, need=False)
-            return {"me": self.me(c, p) if p else None, "fields": FIELDS, "limits": YEAR_SECONDS}
-        if (method, path) == ("POST", "/api/register"):
-            name, pw = str(b.get("name", "")).strip(), str(b.get("password", ""))
-            if not re.fullmatch(r"[\w .\-]{2,20}", name):
-                raise Oops("Use 2 to 20 letters or numbers for your player name.")
-            if not 6 <= len(pw) <= 100:
-                raise Oops("The password needs at least 6 characters.")
-            if b.get("field") not in FIELDS:
-                raise Oops("Choose your field.")
-            if b.get("agree") is not True:
-                raise Oops("Tick the box to agree before you play.")
-            salt = secrets.token_bytes(16)
+            return {"me": self.me(c, p) if p else None, "fields": FIELDS, "genders": GENDERS, "levels": LEVELS}
+        if at == ("POST", "/api/register"):
+            throttle("register", 120, 600)
+            first, last = text(b, "first", "first name", 40), text(b, "last", "last name", 40)
+            email = str(b.get("email", "")).strip()
+            if len(email) > 120 or not re.fullmatch(r"[^@\s<>\"']+@[^@\s<>\"']+\.[^@\s<>\"']{2,}", email):
+                raise Oops("Please enter a correct email address.")
+            pw = check_pw(b)
             try:
-                pid = c.execute("INSERT INTO players(name,field,salt,pw,created) VALUES(?,?,?,?,?)",
-                                (name, b["field"], salt, hash_pw(pw, salt), time.time())).lastrowid
+                birth = date.fromisoformat(str(b.get("birth", "")))
+            except ValueError:
+                raise Oops("Please enter your birth date.")
+            age = (date.today() - birth).days / 365.25
+            if not 16 <= age <= 100:
+                raise Oops("You must be at least 16 years old to play." if age < 16 else "Please check your birth date.")
+            if b.get("gender") not in GENDERS or b.get("field") not in FIELDS or b.get("level") not in LEVELS:
+                raise Oops("Please choose an answer in every list.")
+            uni = text(b, "university", "university or company", 80)
+            if b.get("agree") is not True:
+                raise Oops("Please tick the box about your data.")
+            FAILS["register"].append(time.time())
+            salt, ok = secrets.token_bytes(16), setting(c, "auto", False)
+            try:
+                pid = c.execute("INSERT INTO players(email,first,last,birth,gender,field,university,level,salt,pw,status,created,seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (email, first, last, birth.isoformat(), b["gender"], b["field"], uni, b["level"], salt, hash_pw(pw, salt),
+                                 "approved" if ok else "waiting", time.time(), time.time())).lastrowid
             except sqlite3.IntegrityError:
-                raise Oops("That player name is taken. Choose another one.", 409)
+                raise Oops("There is already an account with this email. Log in instead.", 409)
+            note(c, pid, "signed up")
             return {"ok": True}, self.login(c, pid)
-        if (method, path) == ("POST", "/api/login"):
-            name = str(b.get("name", "")).strip()[:40]
-            throttle(name.lower())
-            p = c.execute("SELECT * FROM players WHERE name=?", (name,)).fetchone()
+        if at == ("POST", "/api/login"):
+            email = str(b.get("email", "")).strip()[:120]
+            throttle(email.lower())
+            p = c.execute("SELECT * FROM players WHERE email=?", (email,)).fetchone()
             good = hash_pw(str(b.get("password", ""))[:100], p["salt"] if p else b"x" * 16)
             if not p or not hmac.compare_digest(good, p["pw"]):
-                FAILS.setdefault(name.lower(), []).append(time.time())
-                raise Oops("The name or password is not right.", 401)
+                FAILS.setdefault(email.lower(), []).append(time.time())
+                raise Oops("The email or password is not right.", 401)
+            note(c, p["id"], "logged in")
             return {"ok": True}, self.login(c, p["id"])
-        if (method, path) == ("GET", "/api/leaderboard"):
-            p = self.player(c, need=False)
-            rows = c.execute("SELECT p.id,p.name,p.field,g.score FROM games g JOIN players p ON p.id=g.player "
-                             "WHERE g.official=1 AND g.finished IS NOT NULL ORDER BY g.score DESC,g.finished").fetchall()
-            out, rank = [], 0
-            for n, r in enumerate(rows, 1):
-                if not out or r["score"] != out[-1]["score"]:
-                    rank = n
-                out.append({"rank": rank, "name": r["name"], "field": r["field"], "score": r["score"], "you": bool(p and p["id"] == r["id"])})
-            return {"rows": [r for i, r in enumerate(out) if i < 50 or r["you"]], "players": len(out)}
+        if at == ("POST", "/api/reset"):                       # with the one-time link an admin made
+            throttle("reset", 30)
+            t = token_id(str(b.get("token", "")))
+            p = c.execute("SELECT * FROM players WHERE reset=? AND reset_until>?", (t, time.time())).fetchone()
+            if not p:
+                FAILS["reset"].append(time.time())
+                raise Oops("This link is not valid any more. Ask for a new one.", 400)
+            pw, salt = check_pw(b), secrets.token_bytes(16)
+            c.execute("UPDATE players SET salt=?,pw=?,reset=NULL WHERE id=?", (salt, hash_pw(pw, salt), p["id"]))
+            c.execute("DELETE FROM sessions WHERE player=?", (p["id"],))
+            note(c, p["id"], "set a new password")
+            return {"ok": True}, self.login(c, p["id"])
 
         p = self.player(c)
-        if (method, path) == ("POST", "/api/logout"):
+        if at == ("POST", "/api/logout"):
             c.execute("DELETE FROM sessions WHERE token=?", (token_id(self.token()),))
             return {"ok": True}, ""
-        if (method, path) == ("POST", "/api/delete-account"):
-            c.execute("BEGIN IMMEDIATE")
-            for q in ("DELETE FROM games WHERE player=?", "DELETE FROM sessions WHERE player=?", "DELETE FROM players WHERE id=?"):
-                c.execute(q, (p["id"],))
-            c.execute("COMMIT")
+        if at == ("POST", "/api/delete-account"):
+            self.erase(c, p["id"])
             return {"ok": True}, ""
-        if (method, path) == ("POST", "/api/game/start"):
-            mode = b.get("mode")
-            if mode not in E.CITIES:
-                raise Oops("Unknown game.")
+        self.allowed(p)
+        if at == ("GET", "/api/board/practice") or at == ("GET", "/api/board/contest"):
+            return self.board(c, path.rsplit("/", 1)[1], p)
+        if at == ("POST", "/api/game/start"):
+            return self.start(c, p, b.get("mode"))
+        if method == "POST" and path in ("/api/game/sync", "/api/game/resume"):
             c.execute("BEGIN IMMEDIATE")
-            row = c.execute("SELECT * FROM games WHERE player=? AND mode=? AND finished IS NULL ORDER BY id DESC", (p["id"], mode)).fetchone()
-            if not row:
-                first = mode == "ranked" and not c.execute("SELECT 1 FROM games WHERE player=? AND official=1", (p["id"],)).fetchone()
-                gid = c.execute("INSERT INTO games(player,mode,official,state,started) VALUES(?,?,?,?,?)",
-                                (p["id"], mode, int(first), json.dumps(fresh_state(mode)), time.time())).lastrowid
-                row = c.execute("SELECT * FROM games WHERE id=?", (gid,)).fetchone()
-            c.execute("COMMIT")
-            return view(row)
-        if method == "POST" and path in ("/api/game/run", "/api/game/next", "/api/game/rate"):
-            c.execute("BEGIN IMMEDIATE")
-            gid = b.get("id")
-            row = c.execute("SELECT * FROM games WHERE id=? AND player=?", (gid if isinstance(gid, int) else 0, p["id"])).fetchone()
-            if not row:
+            gid, now = b.get("id"), time.time()
+            g = c.execute("SELECT * FROM games WHERE id=? AND player=?", (gid if type(gid) is int else 0, p["id"])).fetchone()
+            if not g:
                 raise Oops("Game not found.", 404)
-            if path.endswith("run"):
-                run_year(c, row, b)
-            elif path.endswith("next"):
-                next_year(c, row)
-            else:
-                if row["finished"] is None or any(b.get(k) not in (1, 2, 3, 4, 5) for k in ("fun", "clear")):
-                    raise Oops("Choose a number for both questions.")
-                c.execute("UPDATE games SET fun=?,clear=?,comment=? WHERE id=?", (b["fun"], b["clear"], str(b.get("comment", ""))[:500], row["id"]))
-            row = c.execute("SELECT * FROM games WHERE id=?", (row["id"],)).fetchone()
+            if g["finished"] is not None:
+                c.execute("COMMIT")
+                return {"finished": True, "result": json.loads(g["result"]), "complete": g["complete"]}
+            g = start_clock(c, g, now)
+            if path.endswith("resume"):
+                c.execute("COMMIT")
+                return view(g, now)
+            have = len(json.loads(g["actions"]))
+            if b.get("have") != have:                            # the page and the server disagree, for example after a lost answer
+                c.execute("COMMIT")
+                return dict(view(g, now), again=True)
+            acts = check_actions(g, b.get("actions") or [], now)
+            go = g["go"]
+            if b.get("go") is True and go is None:
+                go = now
+            live = b.get("profit")
+            live = max(-1e5, min(1e5, float(live))) if isinstance(live, (int, float)) and not isinstance(live, bool) and live == live else g["live"]
+            c.execute("UPDATE games SET actions=?,go=?,live=?,tick=? WHERE id=?", (json.dumps(acts), go, live, max(0, tick_now(dict(g, go=go), now)), g["id"]))
+            g = c.execute("SELECT * FROM games WHERE id=?", (g["id"],)).fetchone()
+            t, out = tick_now(g, now), {"have": len(acts), "since": None if g["go"] is None else now - g["go"]}
+            if b.get("end") is True:
+                if t >= R.TICKS - 2:
+                    out.update(finished=True, complete=1, result=close_game(c, g, R.TICKS))
+                elif g["mode"] == "practice" or p["admin"]:
+                    out.update(finished=True, complete=0, result=close_game(c, g, max(0, t)))
+                else:
+                    raise Oops("The contest runs until 31 December.", 409)
             c.execute("COMMIT")
-            return view(row)
+            return out
+        if path.startswith("/api/admin/"):
+            self.admin(c)
+            return self.panel(c, method, path[11:], b, p)
+        raise Oops("Not found.", 404)
+
+    def start(self, c, p, mode):
+        if mode not in ("practice", "contest"):
+            raise Oops("Unknown game.")
+        sweep(c)
+        c.execute("BEGIN IMMEDIATE")
+        now, contest = time.time(), setting(c, "contest", {"open": False, "n": 0})
+        official, events = 0, None
+        if mode == "contest":
+            if not contest["open"]:
+                raise Oops("The contest is not open yet.", 409)
+            if not p["admin"]:
+                official = 1
+                if c.execute("SELECT 1 FROM games WHERE player=? AND official=1 AND contest=?", (p["id"], contest["n"])).fetchone():
+                    raise Oops("You have already played the contest. You can still practise.", 409)
+            events = setting(c, "contest_events")
+        for g in c.execute("SELECT * FROM games WHERE player=? AND finished IS NULL", (p["id"],)).fetchall():
+            if g["official"]:
+                raise Oops("Your contest game is still running. Go back to it first.", 409)
+            g = start_clock(c, g, now)
+            close_game(c, g, max(0, tick_now(g, now)))
+        gid = c.execute("INSERT INTO games(player,mode,official,contest,events,created) VALUES(?,?,?,?,?,?)",
+                        (p["id"], mode, official, contest["n"] if mode == "contest" else None, json.dumps(events or R.crises()), now)).lastrowid
+        note(c, p["id"], "started a game", mode)
+        g = c.execute("SELECT * FROM games WHERE id=?", (gid,)).fetchone()
+        c.execute("COMMIT")
+        return view(g, now)
+
+    def erase(self, c, pid):
+        c.execute("BEGIN IMMEDIATE")
+        for q in ("DELETE FROM games WHERE player=?", "DELETE FROM sessions WHERE player=?", "DELETE FROM log WHERE player=?", "DELETE FROM players WHERE id=?"):
+            c.execute(q, (pid,))
+        c.execute("COMMIT")
+
+    def panel(self, c, method, what, b, me):
+        if (method, what) == ("GET", "players"):
+            sweep(c)
+            rows = c.execute("SELECT p.*,(SELECT COUNT(*) FROM games g WHERE g.player=p.id AND g.mode='practice') practised,"
+                             "(SELECT MAX(profit) FROM games g WHERE g.player=p.id AND g.mode='practice' AND g.complete=1) best,"
+                             "(SELECT profit FROM games g WHERE g.player=p.id AND g.official=1 AND g.complete=1 ORDER BY id DESC LIMIT 1) contest,"
+                             "(SELECT COUNT(*) FROM games g WHERE g.player=p.id AND g.finished IS NULL) playing FROM players p ORDER BY p.id DESC").fetchall()
+            keep = ("id", "email", "first", "last", "birth", "gender", "field", "university", "level", "status", "admin", "created", "seen", "practised", "best", "contest", "playing")
+            contest = setting(c, "contest", {"open": False, "n": 0})
+            return {"players": [{k: r[k] for k in keep} for r in rows], "auto": setting(c, "auto", False), "contest": contest, "you": me["id"]}
+        if (method, what) == ("GET", "log"):
+            rows = c.execute("SELECT l.at,l.what,l.detail,l.player,p.first,p.last FROM log l LEFT JOIN players p ON p.id=l.player ORDER BY l.id DESC LIMIT 300").fetchall()
+            return {"log": [dict(r) for r in rows]}
+        if method == "POST" and what in ("player", "game", "decide", "reset-link", "delete", "auto", "contest"):
+            if what == "auto":
+                put(c, "auto", b.get("on") is True)
+                return {"ok": True}
+            if what == "contest":
+                k = setting(c, "contest", {"open": False, "n": 0})
+                if b.get("new") is True:                         # a new contest: new crises, everybody may play once more
+                    k = {"open": False, "n": k["n"] + 1}
+                    put(c, "contest_events", R.crises())
+                elif b.get("open") is True and k["n"] == 0:
+                    k = {"open": True, "n": 1}
+                    put(c, "contest_events", R.crises())
+                else:
+                    k["open"] = b.get("open") is True
+                put(c, "contest", k)
+                note(c, me["id"], "contest", f"number {k['n']}, {'open' if k['open'] else 'closed'}")
+                return {"ok": True, "contest": k}
+            pid = b.get("id") if type(b.get("id")) is int else 0
+            if what == "game":
+                g = c.execute("SELECT * FROM games WHERE id=?", (pid,)).fetchone()
+                if not g:
+                    raise Oops("Game not found.", 404)
+                return {"actions": json.loads(g["actions"]), "events": json.loads(g["events"]), "result": json.loads(g["result"]) if g["result"] else None}
+            q = c.execute("SELECT * FROM players WHERE id=?", (pid,)).fetchone()
+            if not q:
+                raise Oops("Player not found.", 404)
+            if what == "player":
+                return {"games": [{k: g[k] for k in ("id", "mode", "official", "created", "finished", "complete", "tick", "profit")} | {"actions": len(json.loads(g["actions"]))}
+                                  for g in c.execute("SELECT * FROM games WHERE player=? ORDER BY id DESC LIMIT 300", (pid,))],
+                        "log": [dict(r) for r in c.execute("SELECT at,what,detail FROM log WHERE player=? ORDER BY id DESC LIMIT 300", (pid,))]}
+            if q["id"] == me["id"] and what in ("decide", "delete"):
+                raise Oops("You cannot do this to your own account.")
+            if what == "decide":
+                if b.get("status") not in ("approved", "rejected", "waiting"):
+                    raise Oops("Unknown answer.")
+                c.execute("UPDATE players SET status=? WHERE id=?", (b["status"], pid))
+                note(c, pid, b["status"], f"by {me['first']}")
+                return {"ok": True}
+            if what == "reset-link":
+                t = secrets.token_urlsafe(24)
+                c.execute("UPDATE players SET reset=?,reset_until=? WHERE id=?", (token_id(t), time.time() + 86400, pid))
+                note(c, pid, "password link made", f"by {me['first']}")
+                return {"token": t}
+            self.erase(c, pid)
+            return {"ok": True}
         raise Oops("Not found.", 404)
 
     def do_GET(self):
         path = self.path.split("?")[0]
         if path.startswith("/api/"):
             return self.handle_api("GET")
-        if path == "/demo/":
-            path = "/demo"
+        path = path.rstrip("/") or "/"
         if path in PAGES:
             name, kind = PAGES[path]
             with open(os.path.join(HERE, name), "rb") as f:
@@ -343,68 +533,65 @@ class Web(BaseHTTPRequestHandler):
         self.handle_api("POST")
 
 
-def export(path):
-    c = db()
-    rows = c.execute("SELECT p.name,p.field,g.mode,g.official,g.score,g.play_seconds,g.fun,g.clear,g.comment,g.finished "
-                     "FROM games g JOIN players p ON p.id=g.player WHERE g.finished IS NOT NULL ORDER BY g.id").fetchall()
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f)
-        w.writerow(["player", "field", "game", "official", "score", "seconds_planning", "fun_1_5", "clear_1_5", "comment", "finished"])
-        for r in rows:
-            r = list(r)
-            for k in (0, 8):                       # stop spreadsheets from running text as a formula
-                if r[k] and str(r[k])[0] in "=+-@":
-                    r[k] = "'" + r[k]
-            r[5] = round(r[5])
-            r[9] = time.strftime("%Y-%m-%d %H:%M", time.localtime(r[9]))
-            w.writerow(r)
-    print(f"Saved {len(rows)} finished games to {path}")
+def export_text(c):
+    f = io.StringIO()
+    w = csv.writer(f)
+    w.writerow(["first", "last", "email", "birth date", "gender", "field", "university", "level", "status", "signed up",
+                "game", "official", "started", "complete", "profit (thousand euro)", "invested", "earned", "served", "actions"])
+    day = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t else ""
+    for p in c.execute("SELECT * FROM players ORDER BY id").fetchall():
+        who = [p[k] for k in ("first", "last", "email", "birth", "gender", "field", "university", "level", "status")] + [day(p["created"])]
+        who = ["'" + v if isinstance(v, str) and v[:1] in "=+-@" else v for v in who]       # stop spreadsheets from running text as a formula
+        games = c.execute("SELECT * FROM games WHERE player=? AND finished IS NOT NULL ORDER BY id", (p["id"],)).fetchall()
+        for g in games or [None]:
+            if g is None:
+                w.writerow(who)
+                continue
+            r = json.loads(g["result"])
+            w.writerow(who + [g["mode"], g["official"], day(g["created"]), g["complete"], round(r["profit"], 1), round(r["invested"], 1), round(r["income"], 1),
+                              round(r["served"], 3), len(json.loads(g["actions"]))])
+    return f.getvalue()
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = os.name != "nt"          # on Windows this would let two servers share a port
-    request_queue_size = 64
+    request_queue_size = 128
 
 
 def main():
-    a = argparse.ArgumentParser(description="Charge City")
+    a = argparse.ArgumentParser(description="Milan 2030")
     a.add_argument("--port", type=int, default=8000)
     a.add_argument("--lan", action="store_true")
     a.add_argument("--export", metavar="FILE")
-    a.add_argument("--new-password", metavar="NAME")
+    a.add_argument("--make-admin", metavar="EMAIL")
     a.add_argument("--delete-all", action="store_true")
     o = a.parse_args()
+    setup()
     c = db()
-    c.executescript(SCHEMA)
     if o.export:
-        return export(o.export)
-    if o.new_password:
-        pw, salt = secrets.token_hex(4), secrets.token_bytes(16)
-        p = c.execute("SELECT id FROM players WHERE name=?", (o.new_password,)).fetchone()
-        if not p:
-            return print("No player with that name.")
-        c.execute("UPDATE players SET salt=?,pw=? WHERE id=?", (salt, hash_pw(pw, salt), p["id"]))
-        c.execute("DELETE FROM sessions WHERE player=?", (p["id"],))
-        return print("New password:", pw)
+        with open(o.export, "w", newline="", encoding="utf-8-sig") as f:
+            f.write(export_text(c))
+        return print("Saved", o.export)
+    if o.make_admin:
+        n = c.execute("UPDATE players SET admin=1,status='approved' WHERE email=?", (o.make_admin.strip(),)).rowcount
+        return print("Done. This player is an admin now." if n else "No player with that email. Sign up in the game first.")
     if o.delete_all:
         if input("Erase all players and results? Type yes: ").strip().lower() == "yes":
-            c.executescript("DELETE FROM games;DELETE FROM sessions;DELETE FROM players;VACUUM;")
+            c.executescript("DELETE FROM games;DELETE FROM sessions;DELETE FROM log;DELETE FROM players;DELETE FROM settings;VACUUM;")
             print("Erased.")
         return
     c.execute("PRAGMA journal_mode=WAL")
     c.close()
-    for city in E.CITIES.values():
-        city.benchmark()
     try:
         s = Server(("0.0.0.0" if o.lan else "127.0.0.1", o.port), Web)
     except OSError:
-        return print(f"Port {o.port} is already in use. Close the other window, or try: python server.py --port 8010")
-    print(f"\n  Charge City is running:  http://localhost:{o.port}\n  Keep this window open while people play. Press Ctrl+C to stop.\n")
+        return print(f"Port {o.port} is busy. Try: python server.py --port {o.port + 1}")
+    print(f"Milan 2030 is running: http://localhost:{o.port}   (Ctrl+C stops it)")
     try:
         s.serve_forever()
     except KeyboardInterrupt:
-        print("Stopped.")
+        pass
 
 
 if __name__ == "__main__":
