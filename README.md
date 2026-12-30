@@ -40,6 +40,8 @@ Update: `cd ~/charge-city && git pull`, then **Reload** on the Web page. Players
 |---|---|
 | `milan.html` | the game |
 | `admin.html` | the admin panel |
+| `milan-lang.js` | the texts in Italian and Persian |
+| `preview.png` | the picture that LinkedIn shows with the link |
 | `milan-model.js` | rules and data for the page |
 | `rules.py` | the same rules for the server, and the crises |
 | `server.py`, `hosting.py` | server for your computer, and for a web host |

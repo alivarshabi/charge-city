@@ -1,4 +1,5 @@
 *.db*
+*-backups/
 mail.json
 players*.csv
 results*.csv

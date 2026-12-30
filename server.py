@@ -6,7 +6,7 @@
   python server.py --export players.csv  save players and results to a file
   python server.py --delete-all          erase all players and results
 """
-import argparse, csv, hashlib, hmac, io, json, os, re, secrets, sqlite3, sys, time
+import argparse, csv, glob, hashlib, hmac, io, json, os, re, secrets, sqlite3, sys, time
 from datetime import date
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +22,9 @@ LEVELS = ["Bachelor", "Master", "PhD", "Working", "Other"]
 FIELDS = ["Mobility Engineering", "Energy Engineering", "Management Engineering", "Electrical Engineering", "Mechanical Engineering",
           "Computer Science or Data", "Civil or Environmental Engineering", "Architecture or Design", "Economics or Business", "Other"]
 HTML, JS = "text/html; charset=utf-8", "text/javascript; charset=utf-8"
-PAGES = {"/": ("milan.html", HTML), "/demo": ("milan.html", HTML), "/admin": ("admin.html", HTML), "/milan-model.js": ("milan-model.js", JS)}
+PAGES = {"/": ("milan.html", HTML), "/demo": ("milan.html", HTML), "/admin": ("admin.html", HTML), "/milan-model.js": ("milan-model.js", JS), "/milan-lang.js": ("milan-lang.js", JS), "/preview.png": ("preview.png", "image/png")}
+KEEP_YEARS = 2                  # accounts that nobody used for this long are erased
+BACKUPS = 7                     # daily copies of the database that stay on the server
 EMAIL = re.compile(r"[^@\s<>\"']+@[^@\s<>\"']+\.[^@\s<>\"']{2,}")
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -35,6 +37,7 @@ CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY, player INTEGER, mode TE
 CREATE UNIQUE INDEX IF NOT EXISTS one_official ON games(player,contest) WHERE official=1;
 CREATE INDEX IF NOT EXISTS by_player ON games(player);
 CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at REAL, player INTEGER, what TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS feedback(id INTEGER PRIMARY KEY, at REAL, player INTEGER, hard TEXT, clear TEXT, text TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -48,6 +51,10 @@ def db():
 def setup():
     c = db()
     c.executescript(SCHEMA)
+    have = {r["name"] for r in c.execute("PRAGMA table_info(players)")}
+    for col in ("linkedin TEXT DEFAULT ''", "show_li INTEGER DEFAULT 0"):       # columns that came later
+        if col.split()[0] not in have:
+            c.execute("ALTER TABLE players ADD COLUMN " + col)
     c.close()
 
 
@@ -70,6 +77,63 @@ def put(c, key, value):
 
 def note(c, player, what, detail=""):
     c.execute("INSERT INTO log(at,player,what,detail) VALUES(?,?,?,?)", (time.time(), player, what, str(detail)[:300]))
+
+
+def contest_now(c):
+    """The contest settings, and whether it is open at this moment."""
+    k = {"open": False, "n": 0, "from": None, "to": None, **setting(c, "contest", {})}
+    now = time.time()
+    k["on"] = bool(k["open"] or (k["from"] and k["to"] and k["from"] <= now < k["to"]))
+    return k
+
+
+UNI = {"polimi": "Politecnico di Milano", "politecnico": "Politecnico di Milano", "politecnicomilano": "Politecnico di Milano", "polytechnicuniversityofmilan": "Politecnico di Milano",
+       "bocconi": "Università Bocconi", "universitabocconi": "Università Bocconi", "bocconiuniversity": "Università Bocconi", "unimi": "Università degli Studi di Milano",
+       "statale": "Università degli Studi di Milano", "universityofmilan": "Università degli Studi di Milano", "bicocca": "Università di Milano-Bicocca", "unimib": "Università di Milano-Bicocca",
+       "universityofmilanobicocca": "Università di Milano-Bicocca", "polito": "Politecnico di Torino", "cattolica": "Università Cattolica", "sapienza": "Sapienza Università di Roma"}
+
+
+def plain(v):
+    v = "".join(ch for ch in __import__("unicodedata").normalize("NFKD", v.lower()) if ch.isalnum())
+    return v
+
+
+UNI.update({plain(v): v for v in list(UNI.values())})
+
+
+def linkedin(b):
+    """Returns the profile name from a LinkedIn link, or an empty text."""
+    v = str(b.get("linkedin") or "").strip()
+    if not v:
+        return ""
+    m = re.fullmatch(r"(?:https?://)?(?:[a-z]{2,3}\.)?linkedin\.com/in/([^/?#\s<>\"']{2,100})/?(?:[?#].*)?", v, re.I) or re.fullmatch(r"@?([\w-]{3,100})", v)
+    if not m:
+        raise Oops("Please check your LinkedIn link. It looks like linkedin.com/in/your-name.")
+    return m.group(1)
+
+
+def shown(events, tick):
+    """Crises stay secret: the page gets each one only shortly before it needs it."""
+    return [e for e in events if (e["from"] - e.get("warn", 0)) * R.TICKS / 365 <= tick + 25]
+
+
+def daily(c):
+    """Once a day: copy the database and erase accounts that nobody has used for a long time."""
+    today = time.strftime("%Y-%m-%d")
+    if setting(c, "daily") == today:
+        return
+    put(c, "daily", today)
+    folder = DB + "-backups"
+    os.makedirs(folder, exist_ok=True)
+    copy = sqlite3.connect(os.path.join(folder, today + ".db"))
+    c.backup(copy)
+    copy.close()
+    for old in sorted(glob.glob(os.path.join(folder, "*.db")))[:-BACKUPS]:
+        os.remove(old)
+    for r in c.execute("SELECT id FROM players WHERE admin=0 AND seen<?", (time.time() - KEEP_YEARS * 365 * 86400,)).fetchall():
+        for q in ("games", "sessions", "log", "feedback"):
+            c.execute(f"DELETE FROM {q} WHERE player=?", (r["id"],))
+        c.execute("DELETE FROM players WHERE id=?", (r["id"],))
 
 
 class Oops(Exception):
@@ -99,7 +163,7 @@ def details(b):
     """The details a player or an admin may change."""
     if b.get("field") not in FIELDS or b.get("level") not in LEVELS:
         raise Oops("Please choose an answer in every list.")
-    return (text(b, "first", "first name", 40), text(b, "last", "last name", 40), b["field"], text(b, "university", "university or company", 80), b["level"])
+    return (text(b, "first", "first name", 40), text(b, "last", "last name", 40), b["field"], text(b, "university", "university or company", 80), b["level"], linkedin(b), int(b.get("show_li") is True))
 
 
 def check_pw(b):
@@ -149,7 +213,7 @@ def sweep(c):
 
 
 def view(g, now):
-    return {"id": g["id"], "mode": g["mode"], "official": g["official"], "events": json.loads(g["events"]), "actions": json.loads(g["actions"]),
+    return {"id": g["id"], "mode": g["mode"], "official": g["official"], "events": shown(json.loads(g["events"]), tick_now(g, now)), "actions": json.loads(g["actions"]),
             "plan": max(0, g["created"] + R.PLAN - now) if g["go"] is None else 0, "since": None if g["go"] is None else now - g["go"],
             "finished": g["finished"] is not None}
 
@@ -251,6 +315,19 @@ class Web(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/admin/export":
                 self.admin(c)
                 return self.send(200, export_text(c).encode("utf-8-sig"), "text/csv; charset=utf-8", name="milan-2030-players.csv")
+            if method == "GET" and path == "/api/admin/backup":
+                self.admin(c)
+                tmp = DB + ".download"
+                copy = sqlite3.connect(tmp)
+                c.backup(copy)
+                copy.execute("DELETE FROM sessions")
+                copy.commit()
+                copy.close()
+                with open(tmp, "rb") as f:
+                    raw = f.read()
+                os.remove(tmp)
+                put(c, "backup", time.time())
+                return self.send(200, raw, "application/octet-stream", name=time.strftime("milan-2030-backup-%Y-%m-%d.db"))
             if method == "GET" and path == "/api/data.xlsx":
                 self.allowed(self.player(c))
                 with open(os.path.join(HERE, "milan-2030-data.xlsx"), "rb") as f:
@@ -282,7 +359,7 @@ class Web(BaseHTTPRequestHandler):
         return p
 
     def me(self, c, p):
-        contest = setting(c, "contest", {"open": False, "n": 0})
+        contest = contest_now(c)
         rows = c.execute("SELECT * FROM games WHERE player=? ORDER BY id DESC", (p["id"],)).fetchall()
         done = [g for g in rows if g["complete"]]
         prac = [g["profit"] for g in done if g["mode"] == "practice"]
@@ -294,21 +371,22 @@ class Web(BaseHTTPRequestHandler):
             board = c.execute("SELECT profit FROM games WHERE official=1 AND contest=? AND complete=1", (contest["n"],)).fetchall()
             players, rank = len(board), 1 + sum(b["profit"] > off["profit"] for b in board)
         return {"first": p["first"], "last": p["last"], "email": p["email"], "status": p["status"], "admin": p["admin"], "university": p["university"],
-                "field": p["field"], "level": p["level"], "birth": p["birth"], "gender": p["gender"], "practice": {"count": sum(g["mode"] == "practice" for g in rows), "best": max(prac) if prac else None},
-                "contest": {"open": contest["open"], "played": off is not None, "rank": rank, "players": players, "game": off["id"] if off else None},
+                "field": p["field"], "level": p["level"], "birth": p["birth"], "gender": p["gender"], "linkedin": p["linkedin"], "show_li": p["show_li"],
+                "feedback": bool(c.execute("SELECT 1 FROM feedback WHERE player=?", (p["id"],)).fetchone()), "practice": {"count": sum(g["mode"] == "practice" for g in rows), "best": max(prac) if prac else None},
+                "contest": {"open": contest["on"], "in": contest["from"] - now if contest["from"] and contest["from"] > now else None, "played": off is not None, "rank": rank, "players": players, "game": off["id"] if off else None},
                 "going": {"id": going["id"], "mode": going["mode"]} if going else None,
                 "games": [{"id": g["id"], "mode": g["mode"], "at": g["created"], "complete": g["complete"], "profit": g["profit"], "official": g["official"],
                            "result": json.loads(g["result"]) if g["result"] else None} for g in rows if g["finished"]][:60]}
 
     def board(self, c, mode, me):
         sweep(c)
-        contest = setting(c, "contest", {"open": False, "n": 0})
+        contest = contest_now(c)
         now, rows = time.time(), {}
         if mode == "contest":
-            q = c.execute("SELECT g.*,p.first,p.last,p.university FROM games g JOIN players p ON p.id=g.player WHERE g.official=1 AND g.contest=? "
+            q = c.execute("SELECT g.*,p.first,p.last,p.university,p.linkedin,p.show_li FROM games g JOIN players p ON p.id=g.player WHERE g.official=1 AND g.contest=? "
                           "AND p.status='approved' AND (g.complete=1 OR g.finished IS NULL)", (contest["n"],))
         else:
-            q = c.execute("SELECT g.*,p.first,p.last,p.university FROM games g JOIN players p ON p.id=g.player WHERE g.mode='practice' "
+            q = c.execute("SELECT g.*,p.first,p.last,p.university,p.linkedin,p.show_li FROM games g JOIN players p ON p.id=g.player WHERE g.mode='practice' "
                           "AND p.status='approved' AND (g.complete=1 OR (g.finished IS NULL AND g.created>?))", (now - R.PLAN - R.TICKS - SLOW,))
         for g in q:
             live = g["finished"] is None
@@ -316,18 +394,25 @@ class Web(BaseHTTPRequestHandler):
             key = (g["player"], live)
             v = g["live"] if live else g["profit"]
             if key not in rows or v > rows[key]["profit"] or (live and g["id"] > rows[key]["id"]):
-                rows[key] = {"id": g["id"], "name": f"{g['first']} {g['last']}", "university": g["university"], "profit": v, "live": live,
+                rows[key] = {"id": g["id"], "name": f"{g['first']} {g['last']}", "university": UNI.get(plain(g["university"]), g["university"]), "li": g["linkedin"] if g["show_li"] else "", "profit": v, "live": live,
                              "tick": tick_now(g, now) if live else R.TICKS, "you": bool(me and me["id"] == g["player"])}
         out = sorted(rows.values(), key=lambda r: -r["profit"])
         for n, r in enumerate(out, 1):
             r["rank"] = n
             del r["id"]
-        return {"rows": [r for r in out if r["rank"] <= 100 or r["you"]], "open": contest["open"]}
+        # universities: the average of their three best finished players
+        unis = {}
+        for r in out:
+            if not r["live"]:
+                unis.setdefault(plain(r["university"]), []).append(r)
+        table = [{"name": u[0]["university"], "players": len(u), "profit": sum(r["profit"] for r in u[:3]) / len(u[:3]), "you": any(r["you"] for r in u)} for u in unis.values()]
+        return {"rows": [r for r in out if r["rank"] <= 100 or r["you"]], "open": contest["on"], "unis": sorted(table, key=lambda u: -u["profit"])[:50]}
 
     def route(self, c, method, path, b):
         at = (method, path)
         if at == ("GET", "/api/me"):
             p = self.player(c, need=False)
+            daily(c)
             return {"me": self.me(c, p) if p else None, "fields": FIELDS, "genders": GENDERS, "levels": LEVELS}
         if at == ("POST", "/api/register"):
             throttle("register", 120, 600)
@@ -346,14 +431,15 @@ class Web(BaseHTTPRequestHandler):
             if b.get("gender") not in GENDERS or b.get("field") not in FIELDS or b.get("level") not in LEVELS:
                 raise Oops("Please choose an answer in every list.")
             uni = text(b, "university", "university or company", 80)
+            li = linkedin(b)
             if b.get("agree") is not True:
                 raise Oops("Please tick the box about your data.")
             FAILS["register"].append(time.time())
             salt, ok = secrets.token_bytes(16), setting(c, "auto", False)
             try:
-                pid = c.execute("INSERT INTO players(email,first,last,birth,gender,field,university,level,salt,pw,status,created,seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                pid = c.execute("INSERT INTO players(email,first,last,birth,gender,field,university,level,salt,pw,status,created,seen,linkedin,show_li) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (email, first, last, birth.isoformat(), b["gender"], b["field"], uni, b["level"], salt, hash_pw(pw, salt),
-                                 "approved" if ok else "waiting", time.time(), time.time())).lastrowid
+                                 "approved" if ok else "waiting", time.time(), time.time(), li, int(b.get("show_li") is True))).lastrowid
             except sqlite3.IntegrityError:
                 raise Oops("There is already an account with this email. Log in instead.", 409)
             note(c, pid, "signed up")
@@ -390,7 +476,7 @@ class Web(BaseHTTPRequestHandler):
             return {"ok": True}, ""
         self.allowed(p)
         if at == ("POST", "/api/profile"):
-            c.execute("UPDATE players SET first=?,last=?,field=?,university=?,level=? WHERE id=?", (*details(b), p["id"]))
+            c.execute("UPDATE players SET first=?,last=?,field=?,university=?,level=?,linkedin=?,show_li=? WHERE id=?", (*details(b), p["id"]))
             note(c, p["id"], "changed the profile", f"was {p['first']} {p['last']}, {p['university']}")
             return {"ok": True}
         if at == ("POST", "/api/password"):
@@ -405,6 +491,19 @@ class Web(BaseHTTPRequestHandler):
             return {"ok": True}, self.login(c, p["id"])
         if at == ("GET", "/api/board/practice") or at == ("GET", "/api/board/contest"):
             return self.board(c, path.rsplit("/", 1)[1], p)
+        if at == ("POST", "/api/game/view"):                 # a finished game of your own, with every action
+            g = c.execute("SELECT * FROM games WHERE id=? AND player=? AND finished IS NOT NULL", (b.get("id") if type(b.get("id")) is int else 0, p["id"])).fetchone()
+            if not g:
+                raise Oops("Game not found.", 404)
+            return {"id": g["id"], "mode": g["mode"], "official": g["official"], "at": g["created"], "complete": g["complete"], "tick": g["tick"], "events": json.loads(g["events"]),
+                    "actions": json.loads(g["actions"]), "result": json.loads(g["result"])}
+        if at == ("POST", "/api/feedback"):
+            hard, clear = b.get("hard"), b.get("clear")
+            if hard not in ("easy", "right", "hard") or clear not in ("yes", "partly", "no"):
+                raise Oops("Please answer the first two questions.")
+            c.execute("INSERT INTO feedback(at,player,hard,clear,text) VALUES(?,?,?,?,?)", (time.time(), p["id"], hard, clear, str(b.get("text") or "")[:1000]))
+            note(c, p["id"], "gave feedback")
+            return {"ok": True}
         if at == ("POST", "/api/game/start"):
             return self.start(c, p, b.get("mode"))
         if method == "POST" and path in ("/api/game/sync", "/api/game/resume"):
@@ -432,7 +531,7 @@ class Web(BaseHTTPRequestHandler):
             live = max(-1e5, min(1e5, float(live))) if isinstance(live, (int, float)) and not isinstance(live, bool) and live == live else g["live"]
             c.execute("UPDATE games SET actions=?,go=?,live=?,tick=? WHERE id=?", (json.dumps(acts), go, live, max(0, tick_now(dict(g, go=go), now)), g["id"]))
             g = c.execute("SELECT * FROM games WHERE id=?", (g["id"],)).fetchone()
-            t, out = tick_now(g, now), {"have": len(acts), "since": None if g["go"] is None else now - g["go"]}
+            t, out = tick_now(g, now), {"have": len(acts), "since": None if g["go"] is None else now - g["go"], "events": shown(json.loads(g["events"]), tick_now(g, now))}
             if b.get("end") is True:
                 if t >= R.TICKS - 2:
                     out.update(finished=True, complete=1, result=close_game(c, g, R.TICKS))
@@ -452,10 +551,10 @@ class Web(BaseHTTPRequestHandler):
             raise Oops("Unknown game.")
         sweep(c)
         c.execute("BEGIN IMMEDIATE")
-        now, contest = time.time(), setting(c, "contest", {"open": False, "n": 0})
+        now, contest = time.time(), contest_now(c)
         official, events = 0, None
         if mode == "contest":
-            if not contest["open"]:
+            if not contest["on"]:
                 raise Oops("The contest is not open yet.", 409)
             if not p["admin"]:
                 official = 1
@@ -476,7 +575,7 @@ class Web(BaseHTTPRequestHandler):
 
     def erase(self, c, pid):
         c.execute("BEGIN IMMEDIATE")
-        for q in ("DELETE FROM games WHERE player=?", "DELETE FROM sessions WHERE player=?", "DELETE FROM log WHERE player=?", "DELETE FROM players WHERE id=?"):
+        for q in ("DELETE FROM games WHERE player=?", "DELETE FROM sessions WHERE player=?", "DELETE FROM log WHERE player=?", "DELETE FROM feedback WHERE player=?", "DELETE FROM players WHERE id=?"):
             c.execute(q, (pid,))
         c.execute("COMMIT")
 
@@ -487,9 +586,11 @@ class Web(BaseHTTPRequestHandler):
                              "(SELECT MAX(profit) FROM games g WHERE g.player=p.id AND g.mode='practice' AND g.complete=1) best,"
                              "(SELECT profit FROM games g WHERE g.player=p.id AND g.official=1 AND g.complete=1 ORDER BY id DESC LIMIT 1) contest,"
                              "(SELECT COUNT(*) FROM games g WHERE g.player=p.id AND g.finished IS NULL) playing FROM players p ORDER BY p.id DESC").fetchall()
-            keep = ("id", "email", "first", "last", "birth", "gender", "field", "university", "level", "status", "admin", "created", "seen", "practised", "best", "contest", "playing")
-            contest = setting(c, "contest", {"open": False, "n": 0})
-            return {"players": [{k: r[k] for k in keep} for r in rows], "auto": setting(c, "auto", False), "contest": contest, "you": me["id"], "fields": FIELDS, "levels": LEVELS}
+            keep = ("id", "linkedin", "show_li", "email", "first", "last", "birth", "gender", "field", "university", "level", "status", "admin", "created", "seen", "practised", "best", "contest", "playing")
+            contest = contest_now(c)
+            return {"backup": setting(c, "backup"), "players": [{k: r[k] for k in keep} for r in rows], "auto": setting(c, "auto", False), "contest": contest, "you": me["id"], "fields": FIELDS, "levels": LEVELS}
+        if (method, what) == ("GET", "feedback"):
+            return {"feedback": [dict(r) for r in c.execute("SELECT f.*,p.first,p.last,p.field FROM feedback f JOIN players p ON p.id=f.player ORDER BY f.id DESC LIMIT 500")]}
         if (method, what) == ("GET", "log"):
             rows = c.execute("SELECT l.at,l.what,l.detail,l.player,p.first,p.last FROM log l LEFT JOIN players p ON p.id=l.player ORDER BY l.id DESC LIMIT 300").fetchall()
             return {"log": [dict(r) for r in rows]}
@@ -498,15 +599,23 @@ class Web(BaseHTTPRequestHandler):
                 put(c, "auto", b.get("on") is True)
                 return {"ok": True}
             if what == "contest":
-                k = setting(c, "contest", {"open": False, "n": 0})
+                k = contest_now(c)
+                k.pop("on")
                 if b.get("new") is True:                         # a new contest: new crises, everybody may play once more
-                    k = {"open": False, "n": k["n"] + 1}
+                    k = {"open": False, "n": k["n"] + 1, "from": None, "to": None}
                     put(c, "contest_events", R.crises())
-                elif b.get("open") is True and k["n"] == 0:
-                    k = {"open": True, "n": 1}
-                    put(c, "contest_events", R.crises())
+                elif "from" in b:                                # opens and closes by itself
+                    a, z = b["from"], b.get("to")
+                    if a is not None and not (isinstance(a, (int, float)) and isinstance(z, (int, float)) and a < z and z > time.time()):
+                        raise Oops("The end must be after the start, and in the future.")
+                    k.update({"from": a, "to": z if a is not None else None, "open": False})
                 else:
                     k["open"] = b.get("open") is True
+                    if not k["open"]:
+                        k["from"] = k["to"] = None
+                if k["n"] == 0:
+                    k["n"] = 1
+                    put(c, "contest_events", R.crises())
                 put(c, "contest", k)
                 note(c, me["id"], "contest", f"number {k['n']}, {'open' if k['open'] else 'closed'}")
                 return {"ok": True, "contest": k}
@@ -543,7 +652,7 @@ class Web(BaseHTTPRequestHandler):
                 if len(email) > 120 or not EMAIL.fullmatch(email):
                     raise Oops("Please enter a correct email address.")
                 try:
-                    c.execute("UPDATE players SET first=?,last=?,field=?,university=?,level=?,email=? WHERE id=?", (*details(b), email, pid))
+                    c.execute("UPDATE players SET first=?,last=?,field=?,university=?,level=?,linkedin=?,show_li=?,email=? WHERE id=?", (*details(b), email, pid))
                 except sqlite3.IntegrityError:
                     raise Oops("Another account has this email.", 409)
                 note(c, pid, "details changed", f"by {me['first']}")
