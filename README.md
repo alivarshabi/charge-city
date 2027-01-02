@@ -1,6 +1,6 @@
 # Milan 2030
 
-A web game about electric car chargers. You run a charging company in Milan for one year: 3 minutes to plan, then one minute for each month. The player who earns the most wins. It is made for a laptop or computer, in English and Italian.
+A web game about electric car chargers. You run a charging company in Milan for one year: 3 minutes to plan, then one minute for each month. The player who earns the most wins. It is made for a laptop, a computer or an iPad held sideways, in English and Italian.
 
 - 3D map with the real borders of Milan's 9 Municipi, plus Bovisa and Linate
 - Accounts that an admin approves, practice games, one contest game per player, live ranking
